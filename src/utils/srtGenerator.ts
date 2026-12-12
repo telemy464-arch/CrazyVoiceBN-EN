@@ -3,6 +3,17 @@ import type { LanguageId, SrtCue, SrtSettings, VoiceMode } from '../types/tts';
 const SPEAKER_PREFIX_REGEX =
   /^(?:speaker\s*[12]|s[12]|host|guest|co-host|বক্তা\s*[১২12])\s*[:\-–]\s*/i;
 
+const INLINE_AUDIO_TAG_REGEX =
+  /\[[a-zA-Z][a-zA-Z0-9\s_-]{0,36}\]|<(?:breath|laugh|gasp|sigh|chuckle)>/gi;
+
+export function stripInlineEmotionTags(text: string): string {
+  return text
+    .replace(INLINE_AUDIO_TAG_REGEX, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/ *\r?\n */g, '\n')
+    .trim();
+}
+
 /**
  * Formats seconds into standard SubRip timestamp: HH:MM:SS,mmm
  */
@@ -165,7 +176,10 @@ function splitIntoSubtitleLineGroups(
 
   const cleanedParagraphs = rawParagraphs
     .map((line) => {
-      const withoutTags = line.replace(/<(?:breath|laugh|gasp|sigh)>/gi, ' ').replace(/\s+/g, ' ').trim();
+      const withoutTags = line
+        .replace(INLINE_AUDIO_TAG_REGEX, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
       if (voiceMode === 'dual' && settings.stripSpeakerLabels) {
         return withoutTags.replace(SPEAKER_PREFIX_REGEX, '').trim();
       }

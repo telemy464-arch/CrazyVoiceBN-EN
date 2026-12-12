@@ -48,6 +48,18 @@ export interface AnalyzeEmotionsResponse {
   model: string;
 }
 
+export interface TagScriptResponse {
+  taggedScript: string;
+  tagsCount: number;
+  model: string;
+}
+
+export interface InlineAudioTagOption {
+  tag: string;
+  label: string;
+  category: 'emotion' | 'reaction' | 'delivery';
+}
+
 export type GeminiVoiceName =
   | 'Puck'
   | 'Fenrir'
@@ -309,6 +321,28 @@ export const VOCAL_REACTION_OPTIONS: VocalReactionOption[] = [
   { id: 'breath', label: 'Breath Pause', tag: '<breath>' },
   { id: 'laugh', label: 'Natural Laugh', tag: '<laugh>' },
   { id: 'gasp', label: 'Surprised Gasp', tag: '<gasp>' },
+];
+
+export const INLINE_AUDIO_TAGS: InlineAudioTagOption[] = [
+  { tag: '[excited]', label: 'Excited', category: 'emotion' },
+  { tag: '[angry]', label: 'Angry', category: 'emotion' },
+  { tag: '[sad]', label: 'Sad', category: 'emotion' },
+  { tag: '[curious]', label: 'Curious', category: 'emotion' },
+  { tag: '[whisper]', label: 'Whisper', category: 'delivery' },
+  { tag: '[dramatic]', label: 'Dramatic', category: 'emotion' },
+  { tag: '[suspense]', label: 'Suspense', category: 'emotion' },
+  { tag: '[serious]', label: 'Serious', category: 'emotion' },
+  { tag: '[warm]', label: 'Warm', category: 'emotion' },
+  { tag: '[playful]', label: 'Playful', category: 'emotion' },
+  { tag: '[sarcastic]', label: 'Sarcastic', category: 'emotion' },
+  { tag: '[urgent]', label: 'Urgent', category: 'delivery' },
+  { tag: '[calm]', label: 'Calm', category: 'emotion' },
+  { tag: '[laugh]', label: 'Laugh', category: 'reaction' },
+  { tag: '[chuckle]', label: 'Chuckle', category: 'reaction' },
+  { tag: '[gasp]', label: 'Gasp', category: 'reaction' },
+  { tag: '[sigh]', label: 'Sigh', category: 'reaction' },
+  { tag: '[breath]', label: 'Breath', category: 'reaction' },
+  { tag: '[pause]', label: 'Pause', category: 'delivery' },
 ];
 
 export const TONE_PRESETS: TonePresetOption[] = [

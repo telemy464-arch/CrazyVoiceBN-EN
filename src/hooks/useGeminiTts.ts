@@ -26,6 +26,7 @@ import {
   type SpeakerVoiceId,
   type SrtCue,
   type SrtSettings,
+  type TagScriptResponse,
   type TonePresetId,
   type VoiceClip,
   type VoiceCloneMode,
@@ -45,6 +46,7 @@ import {
   buildSrtFilename,
   parseSrtText,
   serializeSrt,
+  stripInlineEmotionTags,
 } from '../utils/srtGenerator';
 
 const CLONED_VOICES_STORAGE_KEY = 'voiceover_studio_cloned_voices_v1';
@@ -84,9 +86,12 @@ export interface UseGeminiTtsReturn {
   resetVoiceParams: () => void;
   emotionBeats: EmotionBeat[];
   isAnalyzingEmotions: boolean;
+  isTaggingScript: boolean;
   emotionAnalysisError: string | null;
   isEmotionOutdated: boolean;
   analyzeScriptEmotions: () => Promise<EmotionBeat[] | null>;
+  autoTagScriptEmotions: () => Promise<boolean>;
+  stripScriptEmotionTags: () => void;
   updateEmotionBeat: (beatId: string, patch: Partial<EmotionBeat>) => void;
   clearEmotionBeats: () => void;
   clearEmotionAnalysisError: () => void;
@@ -172,6 +177,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const [emotionBeats, setEmotionBeats] = useState<EmotionBeat[]>([]);
   const [analyzedSignature, setAnalyzedSignature] = useState<string | null>(null);
   const [isAnalyzingEmotions, setIsAnalyzingEmotions] = useState<boolean>(false);
+  const [isTaggingScript, setIsTaggingScript] = useState<boolean>(false);
   const [emotionAnalysisError, setEmotionAnalysisError] = useState<string | null>(null);
 
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -181,7 +187,10 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const [autoPlayNonce, setAutoPlayNonce] = useState<number>(0);
   const [encodingMp3Id, setEncodingMp3Id] = useState<string | null>(null);
 
-  useAutoUpdateBusy('tts-busy', isGenerating || isCloning || isAnalyzingEmotions);
+  useAutoUpdateBusy(
+    'tts-busy',
+    isGenerating || isCloning || isAnalyzingEmotions || isTaggingScript
+  );
 
   const takeCounterRef = useRef<number>(0);
   const createdUrlsRef = useRef<Set<string>>(new Set());
@@ -608,6 +617,71 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     }
   }, [user, script, voiceMode, language, fetchWithGoogleAuth]);
 
+  const autoTagScriptEmotions = useCallback(async (): Promise<boolean> => {
+    if (!user) {
+      setError('Please sign in with your Gmail / Google account before adding auto-emotions.');
+      return false;
+    }
+
+    const trimmed = script.trim();
+    if (!trimmed) {
+      setError('Enter or paste a script in the box before adding auto-emotions.');
+      return false;
+    }
+
+    setIsTaggingScript(true);
+    setError(null);
+
+    try {
+      const response = await fetchWithGoogleAuth('/api/emotions/tag-script', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          script: trimmed,
+          language,
+          voiceMode,
+        }),
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      const payload = contentType.includes('application/json')
+        ? await response.json()
+        : { error: await response.text() };
+
+      if (!response.ok) {
+        const message =
+          typeof payload?.error === 'string' && payload.error.trim().length > 0
+            ? payload.error
+            : `Auto-emotion tagging failed with status ${response.status}.`;
+        throw new Error(message);
+      }
+
+      const data = payload as TagScriptResponse;
+      if (!data.taggedScript || !data.taggedScript.trim()) {
+        throw new Error('Could not generate emotion tags for this script.');
+      }
+
+      setScript(data.taggedScript);
+      return true;
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unexpected error while adding auto-emotions to your script.';
+      setError(message);
+      return false;
+    } finally {
+      setIsTaggingScript(false);
+    }
+  }, [user, script, language, voiceMode, fetchWithGoogleAuth]);
+
+  const stripScriptEmotionTags = useCallback(() => {
+    setScript((prev) => stripInlineEmotionTags(prev));
+    setError(null);
+  }, []);
+
   const generateVoice = useCallback(async () => {
     if (!user) {
       setError('Please sign in with your Gmail / Google account to generate voiceovers.');
@@ -628,9 +702,10 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     }
 
     setError(null);
+    const hasInlineTags = /\[[a-zA-Z][a-zA-Z0-9\s_-]{0,36}\]/.test(trimmed);
     let beatsForGeneration: EmotionBeat[] | undefined;
 
-    if (tonePreset === 'auto') {
+    if (tonePreset === 'auto' && !hasInlineTags) {
       const signature = makeScriptSignature(trimmed, voiceMode, language);
       if (emotionBeats.length === 0 || analyzedSignature !== signature) {
         const detected = await analyzeScriptEmotions();
@@ -741,12 +816,14 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       const speaker1Display = resolveSpeakerDisplayName(speaker1Voice);
       const speaker2Display = resolveSpeakerDisplayName(speaker2Voice);
 
+      const cleanSpokenScript = stripInlineEmotionTags(trimmed) || trimmed;
+
       const newClip: VoiceClip = {
         id: `take-${takeNumber}-${Date.now()}`,
         takeNumber,
         createdAt: Date.now(),
-        script: trimmed,
-        excerpt: makeScriptExcerpt(trimmed),
+        script: cleanSpokenScript,
+        excerpt: makeScriptExcerpt(cleanSpokenScript),
         language,
         languageLabel: langMeta,
         tonePreset,
@@ -1013,9 +1090,12 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     resetVoiceParams,
     emotionBeats,
     isAnalyzingEmotions,
+    isTaggingScript,
     emotionAnalysisError,
     isEmotionOutdated,
     analyzeScriptEmotions,
+    autoTagScriptEmotions,
+    stripScriptEmotionTags,
     updateEmotionBeat,
     clearEmotionBeats,
     clearEmotionAnalysisError,

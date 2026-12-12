@@ -9,11 +9,13 @@ import {
   ClipboardPaste,
   Eraser,
   FileText,
+  Loader2,
   LogOut,
   Mic,
   Plus,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Users,
   X,
 } from 'lucide-react';
@@ -24,10 +26,12 @@ import {
   DEFAULT_VOICE_PARAMETERS,
   findVoicePreset,
   GEMINI_VOICE_PRESETS,
+  INLINE_AUDIO_TAGS,
   LANGUAGE_OPTIONS,
   TONE_PRESETS,
   type SpeakerVoiceId,
 } from '../types/tts';
+import { stripInlineEmotionTags } from '../utils/srtGenerator';
 import { EmotionDirectorPanel } from './EmotionDirectorPanel';
 import { OfflineIndicator } from './OfflineIndicator';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -68,9 +72,12 @@ export const TtsStudio: React.FC = () => {
     resetVoiceParams,
     emotionBeats,
     isAnalyzingEmotions,
+    isTaggingScript,
     emotionAnalysisError,
     isEmotionOutdated,
     analyzeScriptEmotions,
+    autoTagScriptEmotions,
+    stripScriptEmotionTags,
     updateEmotionBeat,
     clearEmotionBeats,
     clearEmotionAnalysisError,
@@ -107,11 +114,13 @@ export const TtsStudio: React.FC = () => {
   );
 
   const scriptStats = useMemo(() => {
-    const trimmed = script.trim();
     const chars = script.length;
-    const words = trimmed ? trimmed.split(/\s+/).length : 0;
+    const inlineTags =
+      script.match(/\[[a-zA-Z][a-zA-Z0-9\s_-]{0,36}\]/g) ?? [];
+    const cleanSpoken = stripInlineEmotionTags(script);
+    const words = cleanSpoken ? cleanSpoken.split(/\s+/).length : 0;
     const estSeconds = words > 0 ? Math.max(2, Math.round((words / 145) * 60)) : 0;
-    return { chars, words, estSeconds };
+    return { chars, words, estSeconds, tagCount: inlineTags.length };
   }, [script]);
 
   const showTransientNotice = (msg: string) => {
@@ -187,9 +196,36 @@ export const TtsStudio: React.FC = () => {
     });
   };
 
+  const insertInlineTag = (tagText: string) => {
+    if (!tagText) return;
+    const el = textareaRef.current;
+    if (!el) {
+      setScript(script.trim() ? `${script.trimEnd()} ${tagText} ` : `${tagText} `);
+      return;
+    }
+
+    const start = el.selectionStart ?? script.length;
+    const end = el.selectionEnd ?? script.length;
+    const before = script.slice(0, start);
+    const after = script.slice(end);
+    const needsLeadSpace = before.length > 0 && !/[\s\n]$/.test(before);
+    const needsTrailSpace = after.length === 0 || !/^[\s\n]/.test(after);
+    const insertion = `${needsLeadSpace ? ' ' : ''}${tagText}${needsTrailSpace ? ' ' : ''}`;
+    const nextValue = `${before}${insertion}${after}`;
+    const nextCursor = before.length + insertion.length;
+
+    setScript(nextValue);
+    clearError();
+
+    window.requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
   const handleGenerateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isGenerating) return;
+    if (isGenerating || isTaggingScript) return;
     await generateVoice();
   };
 
@@ -1093,6 +1129,86 @@ export const TtsStudio: React.FC = () => {
                 style={{ fontFamily: 'var(--font-bangla)' }}
               />
 
+              {/* Script Box Bottom Action Bar: Add Auto Emotion (ElevenLabs-style Inline Tags) */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#0D1016] border border-[#222836] p-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void autoTagScriptEmotions()}
+                    disabled={
+                      isTaggingScript ||
+                      isGenerating ||
+                      isAnalyzingEmotions ||
+                      script.trim().length === 0
+                    }
+                    className="min-h-[40px] px-3.5 rounded-lg bg-[#1E2432] hover:bg-[#273044] active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed border border-amber-500/60 text-xs sm:text-sm font-semibold text-amber-400 inline-flex items-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+                  >
+                    {isTaggingScript ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span>Adding Auto Emotions…</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {scriptStats.tagCount > 0 ? 'Re-Auto Emotion' : 'Add Auto Emotion'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  <label htmlFor="insert-inline-tag" className="sr-only">
+                    Insert manual emotion tag at cursor
+                  </label>
+                  <select
+                    id="insert-inline-tag"
+                    value=""
+                    disabled={isTaggingScript || isGenerating}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val) insertInlineTag(val);
+                    }}
+                    className="min-h-[40px] px-2.5 rounded-lg bg-[#13161D] hover:bg-[#1A1E28] border border-[#2B3345] text-xs font-medium text-[#CBD5E1] focus:outline-none focus:border-amber-500"
+                  >
+                    <option value="">+ Insert Tag…</option>
+                    <optgroup label="Emotions & Delivery">
+                      {INLINE_AUDIO_TAGS.filter((t) => t.category !== 'reaction').map((item) => (
+                        <option key={item.tag} value={item.tag}>
+                          {item.tag} — {item.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Vocal Reactions (Laugh, Gasp, Sigh)">
+                      {INLINE_AUDIO_TAGS.filter((t) => t.category === 'reaction').map((item) => (
+                        <option key={item.tag} value={item.tag}>
+                          {item.tag} — {item.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
+
+                  {scriptStats.tagCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={stripScriptEmotionTags}
+                      disabled={isTaggingScript || isGenerating}
+                      title="Remove all [emotion] tags from the script box"
+                      className="min-h-[40px] px-3 rounded-lg bg-[#13161D] hover:bg-[#1E2432] disabled:opacity-45 border border-[#262C3A] text-xs font-medium text-[#94A3B8] hover:text-red-300 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+                    >
+                      <X className="w-3.5 h-3.5 shrink-0" />
+                      <span>Clean Tags</span>
+                    </button>
+                  )}
+                </div>
+
+                <span className="text-[11px] text-[#94A3B8] leading-snug">
+                  {scriptStats.tagCount > 0
+                    ? `${scriptStats.tagCount} emotion ${scriptStats.tagCount === 1 ? 'tag' : 'tags'} active · Performed silently (clean .SRT)`
+                    : 'Auto-inserts [angry], [laugh], [whisper], [sad] tags — never spoken aloud'}
+                </span>
+              </div>
+
               {/* Script Telemetry + Clipboard Notice */}
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#94A3B8]">
                 <div className="font-mono tabular-nums flex items-center gap-2">
@@ -1148,7 +1264,12 @@ export const TtsStudio: React.FC = () => {
               <div className="mt-4">
                 <button
                   type="submit"
-                  disabled={isGenerating || isAnalyzingEmotions || script.trim().length === 0}
+                  disabled={
+                    isGenerating ||
+                    isAnalyzingEmotions ||
+                    isTaggingScript ||
+                    script.trim().length === 0
+                  }
                   className="w-full min-h-[52px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 active:scale-[0.99] disabled:opacity-50 disabled:cursor-not-allowed text-[#0B0D11] font-bold text-sm sm:text-base inline-flex items-center justify-center gap-2.5 transition-[background-color,transform] duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400"
                 >
                   {isAnalyzingEmotions || isGenerating ? (

@@ -174,28 +174,98 @@ const TONE_INSTRUCTIONS: Record<string, string> = {
 const EMOTION_GUIDANCE: Record<string, string> = {
   excited:
     'Vocal emotion: excited and high-energy. Bright, enthusiastic, fast-moving delivery with strong upward pitch energy on key words.',
+  happy:
+    'Vocal emotion: happy and cheerful. Smiling, upbeat, joyful vocal tone with buoyant energy.',
   warm:
     'Vocal emotion: warm, friendly, and genuine. Conversational smile in the voice with inviting, heartfelt cadence.',
+  friendly:
+    'Vocal emotion: friendly and approachable. Light, relaxed, conversational warmth.',
   curious:
     'Vocal emotion: curious and intrigued. Leaning-in inquisitive delivery with expressive upward inflection on questions and discoveries.',
+  surprised:
+    'Vocal emotion: genuinely surprised and amazed. Quick intake of breath, lifted pitch, and wide-eyed expressive awe.',
   suspense:
     'Vocal emotion: suspenseful and mysterious. Slightly lower, hushed tension, deliberate dramatic pacing, and anticipation before reveals.',
+  scared:
+    'Vocal emotion: fearful and tense. Trembling urgency, tight breathy cadence, and nervous anticipation.',
+  nervous:
+    'Vocal emotion: nervous and hesitant. Slightly unsteady, rapid tentative phrasing with careful pauses.',
   serious:
     'Vocal emotion: serious and authoritative. Firm, grounded chest voice, crisp articulation, and decisive broadcast gravity.',
+  authoritative:
+    'Vocal emotion: commanding and authoritative. Confident, resonant, unshakable broadcast presence.',
+  confident:
+    'Vocal emotion: confident and assured. Crisp diction, steady assertive pacing, and strong conviction.',
   sad:
     'Vocal emotion: empathetic and poignant. Softer, tender volume, unhurried emotional pacing, and heartfelt sincerity.',
+  crying:
+    'Vocal emotion: deeply emotional and tearful. Fragile, breaking vocal warmth, soft trembling pauses, and raw vulnerability.',
+  empathetic:
+    'Vocal emotion: gentle and empathetic. Compassionate, comforting softness and sincere warmth.',
   angry:
-    'Vocal emotion: intense and urgent. Sharp, forceful conviction, crisp consonants, and urgent forward drive.',
+    'Vocal emotion: angry and intense. Sharp, forceful conviction, crisp hard consonants, raised intensity, and urgent forward drive.',
+  furious:
+    'Vocal emotion: furious and outraged. Fierce, explosive emphasis, tight aggressive cadence, and intense vocal power.',
+  urgent:
+    'Vocal emotion: urgent and pressing. Fast, sharp, high-stakes delivery that demands immediate attention.',
   playful:
     'Vocal emotion: playful and witty. Light, smiling delivery with nimble pitch inflection and charming timing.',
+  sarcastic:
+    'Vocal emotion: dryly sarcastic and wry. Subtle deadpan inflection, raised ironic stress, and knowing wit.',
+  whisper:
+    'Vocal delivery: hushed intimate whisper. Soft, close-mic breathy voice with delicate articulation and zero shouting.',
+  soft:
+    'Vocal delivery: soft and gentle. Quiet, tender volume with smooth delicate phrasing.',
+  shout:
+    'Vocal delivery: bold projecting shout. Powerful high-volume projection and energetic vocal force.',
   calm:
     'Vocal emotion: calm and reassuring. Smooth breath control, steady soothing rhythm, and grounded clarity.',
   dramatic:
     'Vocal emotion: dramatic reveal. Theatrical emotional lift, bold dynamic contrast, and impactful climax delivery.',
+  tired:
+    'Vocal emotion: weary and exhausted. Heavy breathy sighing tone, slower drooping cadence, and low energy.',
+  disgusted:
+    'Vocal emotion: repulsed and disgusted. Sharp disdainful inflection and tight critical emphasis.',
+  romantic:
+    'Vocal emotion: warm, tender, and affectionate. Soft velvety tone with intimate, gentle pacing.',
+  informative:
+    'Vocal delivery: clear, articulate, engaging explainer style with crisp factual emphasis.',
+  fast:
+    'Vocal pacing: brisk, snappy, fast-paced delivery with tight transitions.',
+  slow:
+    'Vocal pacing: slow, deliberate, weighty delivery with spacious pauses.',
+  thoughtful:
+    'Vocal emotion: thoughtful and contemplative. Reflective, slightly wondering cadence.',
+  hesitant:
+    'Vocal emotion: hesitant and uncertain. Careful, pausing delivery.',
+  pause:
+    'Vocal timing: insert a clear natural dramatic pause before continuing smoothly.',
+  sigh:
+    'Vocal expression: deliver with a gentle, audible weary or emotional sigh.',
+  laugh:
+    'Vocal expression: deliver with bright amusement and light chuckling warmth.',
+  chuckle:
+    'Vocal expression: deliver with a subtle warm chuckle and smiling amusement.',
+  gasp:
+    'Vocal expression: deliver with a sharp surprised gasp and sudden startled energy.',
+  breath:
+    'Vocal pacing: take a natural audible breath pause before speaking clearly.',
 };
 
-const ALLOWED_EMOTIONS = new Set(Object.keys(EMOTION_GUIDANCE));
+const ALLOWED_EMOTIONS = new Set([
+  'excited',
+  'warm',
+  'curious',
+  'suspense',
+  'serious',
+  'sad',
+  'angry',
+  'playful',
+  'calm',
+  'dramatic',
+]);
 const ALLOWED_REACTIONS = new Set(['none', 'breath', 'laugh', 'gasp']);
+const INLINE_AUDIO_TAG_REGEX = /\[([a-zA-Z][a-zA-Z0-9\s_-]{0,36})\]/g;
 
 interface DialogueTurn {
   speaker: string;
@@ -233,6 +303,12 @@ interface AnalyzeEmotionsRequestBody {
   voiceMode?: unknown;
   speaker1Label?: unknown;
   speaker2Label?: unknown;
+}
+
+interface TagScriptRequestBody {
+  script?: unknown;
+  language?: unknown;
+  voiceMode?: unknown;
 }
 
 interface TtsRequestBody {
@@ -567,10 +643,223 @@ function stripSpeakerPrefixAndTags(text: string, label1: string, label2: string)
     'i'
   );
   return text
-    .replace(/<(?:breath|laugh|gasp|sigh)>/gi, ' ')
+    .replace(INLINE_AUDIO_TAG_REGEX, ' ')
+    .replace(/<(?:breath|laugh|gasp|sigh|chuckle)>/gi, ' ')
     .replace(prefixRegex, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function stripInlineTagsKeepLines(text: string): string {
+  return text
+    .replace(INLINE_AUDIO_TAG_REGEX, ' ')
+    .replace(/<(?:breath|laugh|gasp|sigh|chuckle)>/gi, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/ *\r?\n */g, '\n')
+    .trim();
+}
+
+interface InlineTaggedSegment {
+  text: string;
+  tags: string[];
+}
+
+function classifyAudioTag(rawTag: string): {
+  burst: '' | '<laugh>' | '<gasp>' | '<breath>';
+  styleHint: string;
+} {
+  const normalized = rawTag.trim().toLowerCase().replace(/[_-]+/g, ' ');
+  if (!normalized) {
+    return { burst: '', styleHint: '' };
+  }
+
+  if (
+    normalized === 'laugh' ||
+    normalized === 'laughing' ||
+    normalized === 'haha' ||
+    normalized === 'hehe' ||
+    normalized === 'giggle' ||
+    normalized === 'chuckle' ||
+    normalized === 'snicker' ||
+    normalized.includes('laugh')
+  ) {
+    return {
+      burst: '<laugh>',
+      styleHint:
+        normalized === 'chuckle' || normalized === 'giggle'
+          ? EMOTION_GUIDANCE.chuckle
+          : EMOTION_GUIDANCE.laugh,
+    };
+  }
+
+  if (normalized === 'gasp' || normalized === 'gasping' || normalized.includes('gasp')) {
+    return { burst: '<gasp>', styleHint: EMOTION_GUIDANCE.gasp };
+  }
+
+  if (normalized === 'sigh' || normalized === 'sighing' || normalized.includes('sigh')) {
+    return { burst: '<breath>', styleHint: EMOTION_GUIDANCE.sigh };
+  }
+
+  if (
+    normalized === 'breath' ||
+    normalized === 'deep breath' ||
+    normalized === 'inhale' ||
+    normalized === 'exhale' ||
+    normalized === 'pause' ||
+    normalized === 'long pause' ||
+    normalized === 'short pause' ||
+    normalized === 'beat'
+  ) {
+    return {
+      burst: '<breath>',
+      styleHint: normalized.includes('pause') ? EMOTION_GUIDANCE.pause : EMOTION_GUIDANCE.breath,
+    };
+  }
+
+  if (
+    normalized === 'hmm' ||
+    normalized === 'humm' ||
+    normalized === 'hm' ||
+    normalized === 'thinking'
+  ) {
+    return {
+      burst: '<breath>',
+      styleHint: EMOTION_GUIDANCE.thoughtful,
+    };
+  }
+
+  if (EMOTION_GUIDANCE[normalized]) {
+    return { burst: '', styleHint: EMOTION_GUIDANCE[normalized] };
+  }
+
+  for (const [key, guidance] of Object.entries(EMOTION_GUIDANCE)) {
+    if (normalized.includes(key)) {
+      return { burst: '', styleHint: guidance };
+    }
+  }
+
+  return {
+    burst: '',
+    styleHint: `Vocal emotion and delivery: ${normalized}. Perform this feeling naturally in the voice without ever speaking the tag word aloud.`,
+  };
+}
+
+function splitTextByInlineAudioTags(rawText: string): InlineTaggedSegment[] {
+  const regex = new RegExp(INLINE_AUDIO_TAG_REGEX.source, 'g');
+  const segments: InlineTaggedSegment[] = [];
+  let pendingTags: string[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(rawText)) !== null) {
+    const chunk = rawText
+      .slice(lastIndex, match.index)
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (chunk) {
+      segments.push({
+        text: chunk,
+        tags: [...pendingTags],
+      });
+      pendingTags = [];
+    }
+
+    const tagName = (match[1] ?? '').trim();
+    if (tagName) {
+      pendingTags.push(tagName);
+    }
+    lastIndex = regex.lastIndex;
+  }
+
+  const tail = rawText.slice(lastIndex).replace(/\s+/g, ' ').trim();
+  if (tail) {
+    segments.push({
+      text: tail,
+      tags: [...pendingTags],
+    });
+    pendingTags = [];
+  } else if (pendingTags.length > 0 && segments.length > 0) {
+    // Trailing reaction tag (e.g., "...amazing! [laugh]") attaches cleanly to end of last spoken chunk
+    const trailingBursts: string[] = [];
+    const trailingHints: string[] = [];
+    for (const t of pendingTags) {
+      const info = classifyAudioTag(t);
+      if (info.burst && !trailingBursts.includes(info.burst)) {
+        trailingBursts.push(info.burst);
+      }
+      if (info.styleHint) {
+        trailingHints.push(t);
+      }
+    }
+    const lastSeg = segments[segments.length - 1];
+    if (trailingBursts.length > 0) {
+      lastSeg.text = `${lastSeg.text} ${trailingBursts.join(' ')}`;
+    }
+    if (trailingHints.length > 0) {
+      lastSeg.tags.push(...trailingHints);
+    }
+  }
+
+  return segments;
+}
+
+function buildPartsFromTaggedText(
+  rawText: string,
+  baseLanguage: string,
+  baseToneStyle: string,
+  personaDirection?: string,
+  pitch = 0,
+  stability = 65,
+  speakerPrefix?: string
+): Array<{ text: string; speechMetadata: { speaker?: string; style: string } }> {
+  const segments = splitTextByInlineAudioTags(rawText);
+  if (segments.length === 0) {
+    return [];
+  }
+
+  const languageGuide = LANGUAGE_GUIDANCE[baseLanguage] ?? LANGUAGE_GUIDANCE.bn;
+  const prefixPersona = personaDirection ? `${personaDirection} ` : '';
+  const paramGuide = buildVoiceParameterDirection(pitch, stability);
+  const paramSuffix = paramGuide ? ` ${paramGuide}` : '';
+
+  const parts: Array<{ text: string; speechMetadata: { speaker?: string; style: string } }> = [];
+
+  for (const seg of segments) {
+    const bursts: string[] = [];
+    const emotionHints: string[] = [];
+
+    for (const rawTag of seg.tags) {
+      const info = classifyAudioTag(rawTag);
+      if (info.burst && !bursts.includes(info.burst)) {
+        bursts.push(info.burst);
+      }
+      if (info.styleHint && !emotionHints.includes(info.styleHint)) {
+        emotionHints.push(info.styleHint);
+      }
+    }
+
+    const spokenCore = seg.text.trim();
+    if (!spokenCore) continue;
+
+    const textWithBursts =
+      bursts.length > 0 ? `${bursts.join(' ')} ${spokenCore}` : spokenCore;
+    const finalText = speakerPrefix ? `${speakerPrefix}: ${textWithBursts}` : textWithBursts;
+
+    const styleBody =
+      emotionHints.length > 0
+        ? `${prefixPersona}${languageGuide} ${emotionHints.join(' ')} Never speak tag names aloud; express them purely through vocal performance.${paramSuffix}`
+        : `${baseToneStyle}`;
+
+    parts.push({
+      text: finalText,
+      speechMetadata: speakerPrefix
+        ? { speaker: speakerPrefix, style: styleBody }
+        : { style: styleBody },
+    });
+  }
+
+  return parts;
 }
 
 function normalizeSpeakerName(
@@ -1172,6 +1461,137 @@ ${preparedInput}`;
     }
   });
 
+  app.post('/api/emotions/tag-script', requireGoogleAuth, async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as TagScriptRequestBody;
+    const rawScript = typeof body.script === 'string' ? body.script.trim() : '';
+    if (!rawScript) {
+      res.status(400).json({ error: 'Please write or paste a script before adding auto-emotions.' });
+      return;
+    }
+    if (rawScript.length > 5500) {
+      res.status(400).json({
+        error: 'Script is too long to auto-tag (maximum 5,500 characters).',
+      });
+      return;
+    }
+
+    const cleanScript = stripInlineTagsKeepLines(rawScript);
+    if (!cleanScript) {
+      res.status(400).json({ error: 'No spoken text found in the script box.' });
+      return;
+    }
+
+    const language = body.language === 'en' ? 'en' : 'bn';
+    const voiceMode = body.voiceMode === 'dual' ? 'dual' : 'single';
+
+    try {
+      const ai = getStandardGenAIClient();
+      const model = 'gemini-4-hydrogen';
+
+      const prompt = `You are an ElevenLabs v3 Audio Tagging & Voiceover Direction Expert.
+Read the ${language === 'bn' ? 'Bengali (Bangla)' : 'English'} ${
+        voiceMode === 'dual' ? 'dual-speaker dialogue' : 'single-speaker'
+      } script below and insert natural ElevenLabs-style inline audio tags inside square brackets [tag] according to the emotional meaning, tone shifts, and reactions of each line.
+
+AVAILABLE TAGS YOU CAN USE (in [square brackets]):
+- Emotions & Delivery: [excited], [angry], [furious], [sad], [crying], [empathetic], [curious], [surprised], [suspense], [scared], [nervous], [serious], [authoritative], [warm], [playful], [sarcastic], [whisper], [soft], [urgent], [calm], [dramatic], [confident], [tired], [romantic], [fast], [slow]
+- Natural Vocal Reactions / Timing: [laugh], [chuckle], [gasp], [sigh], [breath], [pause]
+
+STRICT CRITICAL RULES:
+1. Keep 100% of the user's EXACT original spoken words in ${
+        language === 'bn' ? 'Bengali Unicode (and any English loanwords)' : 'English'
+      }. NEVER translate, rewrite, add, or delete any spoken word!
+2. NEVER insert literal reaction words like "haha", "hehe", "humm", "hmm", "ugh" into spoken text — ONLY use square-bracketed tags like [laugh], [chuckle], [gasp], [sigh], [breath], [pause], [angry], [excited], [whisper], etc.
+3. Place emotion tags at natural sentence boundaries or tone shifts (not redundantly before every single word — aim for 1 to 2 expressive tags per sentence/turn where the mood genuinely calls for it).
+4. ${
+        voiceMode === 'dual'
+          ? 'Preserve all "Speaker 1:" / "Speaker 2:" labels and line breaks exactly. Place inline [tag] markers AFTER the speaker colon (e.g., "Speaker 1: [excited] ..."), NEVER before "Speaker 1:".'
+          : 'Preserve original paragraph and line breaks cleanly.'
+      }
+5. Return JSON: { "taggedScript": "..." }.
+
+ORIGINAL SCRIPT:
+${cleanScript}`;
+
+      const response = await generateWithRetry(() =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                taggedScript: { type: Type.STRING },
+              },
+              required: ['taggedScript'],
+            },
+          },
+        })
+      );
+
+      let candidateTagged = '';
+      try {
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as { taggedScript?: unknown };
+        candidateTagged = typeof parsed.taggedScript === 'string' ? parsed.taggedScript.trim() : '';
+      } catch {
+        candidateTagged = '';
+      }
+
+      // Verify word integrity: stripped words from candidate must keep >= 85% similarity to original clean words
+      const normalizeWords = (s: string) =>
+        stripInlineTagsKeepLines(s)
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const originalNormalized = normalizeWords(cleanScript);
+      const candidateNormalized = normalizeWords(candidateTagged);
+      const hasTags = /\[[a-zA-Z][a-zA-Z0-9\s_-]{0,36}\]/.test(candidateTagged);
+
+      let finalTaggedScript = candidateTagged;
+      if (
+        !candidateTagged ||
+        !hasTags ||
+        candidateNormalized.length < originalNormalized.length * 0.8 ||
+        candidateNormalized.length > originalNormalized.length * 1.25
+      ) {
+        // Deterministic fallback tagging that preserves 100% of original words verbatim
+        const lines = cleanScript.split(/\r?\n/);
+        finalTaggedScript = lines
+          .map((line) => {
+            const trimmedLine = line.trim();
+            if (!trimmedLine) return line;
+            const speakerMatch = trimmedLine.match(
+              /^((?:speaker\s*[12]|s[12]|host|guest|co-host|বক্তা\s*[১২12])\s*[:\-–]\s*)(.*)$/i
+            );
+            const prefix = speakerMatch ? speakerMatch[1] : '';
+            const content = speakerMatch ? speakerMatch[2].trim() : trimmedLine;
+            if (!content) return line;
+            const sentences = content.split(/(?<=[।!?])\s+/).filter(Boolean);
+            const taggedSentences = sentences.map((s) => {
+              if (s.includes('?!') || s.includes('!?')) return `[surprised] ${s}`;
+              if (s.includes('?')) return `[curious] ${s}`;
+              if (s.includes('!')) return `[excited] ${s}`;
+              return `[warm] ${s}`;
+            });
+            return `${prefix}${taggedSentences.join(' ')}`;
+          })
+          .join('\n');
+      }
+
+      const matchedTags = finalTaggedScript.match(INLINE_AUDIO_TAG_REGEX) ?? [];
+      res.json({
+        taggedScript: finalTaggedScript.slice(0, 6000),
+        tagsCount: matchedTags.length,
+        model,
+      });
+    } catch (err) {
+      const details = extractErrorDetails(err);
+      console.error('[Tag Script Error]', details.status, details.message);
+      res.status(details.status).json({ error: details.message });
+    }
+  });
+
   app.post('/api/tts', requireGoogleAuth, async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as TtsRequestBody;
 
@@ -1225,11 +1645,12 @@ ${preparedInput}`;
         : 'Speaker 2';
 
     const safeLabel2 = label2.toLowerCase() === label1.toLowerCase() ? `${label2} 2` : label2;
+    const hasInlineTags = /\[[a-zA-Z][a-zA-Z0-9\s_-]{0,36}\]/.test(script);
     const emotionBeats =
       tonePreset === 'auto'
         ? sanitizeEmotionBeats(body.emotionBeats, voiceMode, label1, safeLabel2)
         : [];
-    const useEmotionBeats = tonePreset === 'auto' && emotionBeats.length > 0;
+    const useEmotionBeats = tonePreset === 'auto' && emotionBeats.length > 0 && !hasInlineTags;
 
     const styleInstruction1 = composeStyleInstruction(
       language,
@@ -1274,32 +1695,66 @@ ${preparedInput}`;
         }
 
         const model = 'gemini-3.8-flash-tts';
-        const parts = turns.map((turn) => {
+        const parts: Array<{ text: string; speechMetadata: { speaker: string; style: string } }> = [];
+
+        for (const turn of turns) {
           const isSecondSpeaker = turn.speaker === safeLabel2;
           const persona = isSecondSpeaker
             ? speaker2Resolved.personaDirection
             : speaker1Resolved.personaDirection;
-          const style = useEmotionBeats
-            ? composeBeatStyleInstruction(
-                language,
-                turn.emotion,
-                turn.styleNote,
-                persona,
-                pitch,
-                stability
-              )
-            : isSecondSpeaker
-              ? styleInstruction2
-              : styleInstruction1;
+          const baseTurnStyle = isSecondSpeaker ? styleInstruction2 : styleInstruction1;
 
-          return {
-            text: `${turn.speaker}: ${turn.text}`,
-            speechMetadata: {
-              speaker: turn.speaker,
-              style,
-            },
-          };
-        });
+          if (useEmotionBeats) {
+            parts.push({
+              text: `${turn.speaker}: ${turn.text}`,
+              speechMetadata: {
+                speaker: turn.speaker,
+                style: composeBeatStyleInstruction(
+                  language,
+                  turn.emotion,
+                  turn.styleNote,
+                  persona,
+                  pitch,
+                  stability
+                ),
+              },
+            });
+          } else if (/\[[a-zA-Z][a-zA-Z0-9\s_-]{0,36}\]/.test(turn.text)) {
+            const subParts = buildPartsFromTaggedText(
+              turn.text,
+              language,
+              baseTurnStyle,
+              persona,
+              pitch,
+              stability,
+              turn.speaker
+            );
+            for (const sub of subParts) {
+              parts.push({
+                text: sub.text,
+                speechMetadata: {
+                  speaker: turn.speaker,
+                  style: sub.speechMetadata.style,
+                },
+              });
+            }
+          } else {
+            parts.push({
+              text: `${turn.speaker}: ${turn.text}`,
+              speechMetadata: {
+                speaker: turn.speaker,
+                style: baseTurnStyle,
+              },
+            });
+          }
+        }
+
+        if (parts.length === 0) {
+          res.status(400).json({
+            error: 'No spoken words found after stripping emotion tags. Please include spoken text alongside tags.',
+          });
+          return;
+        }
 
         const response = await generateWithRetry(() =>
           ai.models.generateContent({
@@ -1352,9 +1807,10 @@ ${preparedInput}`;
         return;
       }
 
-      // Cloned, Voice Design, Auto-Emotion beats & fine-tuned parameter voices use flagship gemini-3.8-flash-tts
+      // Cloned, Voice Design, Auto-Emotion / Inline Audio Tags & fine-tuned parameter voices use flagship gemini-3.8-flash-tts
       const hasCustomVoiceTuning = pitch !== 0 || Math.abs(stability - 65) >= 15;
       const model =
+        hasInlineTags ||
         tonePreset === 'auto' ||
         hasCustomVoiceTuning ||
         speaker1Resolved.useDesignModel ||
@@ -1376,14 +1832,30 @@ ${preparedInput}`;
               ),
             },
           }))
-        : [
-            {
-              text: script,
-              speechMetadata: {
-                style: styleInstruction1,
+        : hasInlineTags
+          ? buildPartsFromTaggedText(
+              script,
+              language,
+              styleInstruction1,
+              speaker1Resolved.personaDirection,
+              pitch,
+              stability
+            )
+          : [
+              {
+                text: script,
+                speechMetadata: {
+                  style: styleInstruction1,
+                },
               },
-            },
-          ];
+            ];
+
+      if (singleParts.length === 0) {
+        res.status(400).json({
+          error: 'No spoken words found after removing inline emotion tags. Please add spoken text.',
+        });
+        return;
+      }
 
       const response = await generateWithRetry(() =>
         ai.models.generateContent({

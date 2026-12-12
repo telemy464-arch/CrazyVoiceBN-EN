@@ -20,7 +20,11 @@ import {
   type VoiceCloneMode,
   type VoiceMode,
 } from '../types/tts';
-import { convertAudioBlobTo24kMonoWav, formatTimecode } from '../utils/audioExport';
+import {
+  encodePcmChannelsTo24kMonoWav,
+  convertAudioBlobTo24kMonoWav,
+  formatTimecode,
+} from '../utils/audioExport';
 
 interface PreparedAudioSlot {
   label: string;
@@ -70,20 +74,71 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
   const [processingSlot, setProcessingSlot] = useState<RecordingSlot | null>(null);
   const [recordingSlot, setRecordingSlot] = useState<RecordingSlot | null>(null);
   const [recordingSec, setRecordingSec] = useState<number>(0);
+  const [micLevel, setMicLevel] = useState<number>(0);
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
 
   const sampleInputRef = useRef<HTMLInputElement | null>(null);
   const consentInputRef = useRef<HTMLInputElement | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<BlobPart[]>([]);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const processorNodeRef = useRef<ScriptProcessorNode | null>(null);
+  const silentGainRef = useRef<GainNode | null>(null);
+  const pcmChannelsRef = useRef<Float32Array[][]>([]);
+  const sampleRateRef = useRef<number>(48000);
+  const recordingSlotRef = useRef<RecordingSlot | null>(null);
+  const elapsedSecRef = useRef<number>(0);
   const timerRef = useRef<number | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
+
+  const refreshAudioInputs = async () => {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+      return;
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices.filter((d) => d.kind === 'audioinput' && d.deviceId);
+      setMicDevices(inputs);
+    } catch {
+      // Ignore enumeration failure before permissions
+    }
+  };
 
   const stopRecordingHardware = () => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+    if (processorNodeRef.current) {
+      processorNodeRef.current.onaudioprocess = null;
+      try {
+        processorNodeRef.current.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      processorNodeRef.current = null;
+    }
+    if (sourceNodeRef.current) {
+      try {
+        sourceNodeRef.current.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      sourceNodeRef.current = null;
+    }
+    if (silentGainRef.current) {
+      try {
+        silentGainRef.current.disconnect();
+      } catch {
+        // Ignore disconnect error
+      }
+      silentGainRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => undefined);
+      audioCtxRef.current = null;
     }
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -92,18 +147,10 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
   };
 
   useEffect(() => {
+    void refreshAudioInputs();
     const urls = previewUrlsRef.current;
     return () => {
-      if (
-        mediaRecorderRef.current &&
-        mediaRecorderRef.current.state !== 'inactive'
-      ) {
-        try {
-          mediaRecorderRef.current.stop();
-        } catch {
-          // Ignore unmount stop error
-        }
-      }
+      recordingSlotRef.current = null;
       stopRecordingHardware();
       urls.forEach((url) => URL.revokeObjectURL(url));
       urls.clear();
@@ -170,105 +217,173 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
     await processIncomingBlob(slot, file, file.name);
   };
 
+  const finalizeCapturedPcm = (slot: RecordingSlot) => {
+    const channelBuckets = pcmChannelsRef.current;
+    pcmChannelsRef.current = [];
+    if (channelBuckets.length === 0 || channelBuckets[0].length === 0) {
+      setLocalError('No microphone audio was captured. Please check your microphone and try again.');
+      return;
+    }
+
+    setProcessingSlot(slot);
+    try {
+      const mergedChannels = channelBuckets.map((chunks) => {
+        const total = chunks.reduce((sum, c) => sum + c.length, 0);
+        const merged = new Float32Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.length;
+        }
+        return merged;
+      });
+
+      const result = encodePcmChannelsTo24kMonoWav(mergedChannels, sampleRateRef.current);
+      setPreparedSlot(slot, {
+        label: slot === 'sample' ? 'Mic voice sample' : 'Mic consent clip',
+        wavUrl: result.wavUrl,
+        base64: result.base64,
+        durationSec: result.durationSec,
+      });
+    } catch (err) {
+      setLocalError(
+        err instanceof Error
+          ? err.message
+          : 'Could not process microphone audio. Please try again.'
+      );
+    } finally {
+      setProcessingSlot(null);
+    }
+  };
+
+  const stopRecording = () => {
+    const activeSlot = recordingSlotRef.current;
+    if (!activeSlot) return;
+    recordingSlotRef.current = null;
+    stopRecordingHardware();
+    setRecordingSlot(null);
+    setRecordingSec(0);
+    setMicLevel(0);
+    finalizeCapturedPcm(activeSlot);
+  };
+
   const startRecording = async (slot: RecordingSlot) => {
-    if (recordingSlot !== null) return;
+    if (recordingSlotRef.current !== null) return;
     setLocalError(null);
     onClearCloneError();
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
 
     if (
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== 'function' ||
-      typeof MediaRecorder === 'undefined'
+      !AudioCtx
     ) {
       setLocalError(
-        'Direct microphone recording is unavailable in this browser. Use the Upload button to select an audio file instead.'
+        'Direct microphone recording is unavailable in this browser. Use Upload Audio to select a WAV/MP3 file instead.'
       );
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          channelCount: 1,
-        },
-      });
+      let stream: MediaStream;
+      const baseAudioConstraints: MediaTrackConstraints = {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: true,
+      };
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: selectedMicId
+            ? { ...baseAudioConstraints, deviceId: { exact: selectedMicId } }
+            : baseAudioConstraints,
+        });
+      } catch (constraintErr) {
+        if (
+          selectedMicId &&
+          constraintErr instanceof Error &&
+          constraintErr.name === 'OverconstrainedError'
+        ) {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: baseAudioConstraints,
+          });
+          setSelectedMicId('');
+        } else {
+          throw constraintErr;
+        }
+      }
+
       mediaStreamRef.current = stream;
-      chunksRef.current = [];
+      void refreshAudioInputs();
 
-      const preferredTypes = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4',
-        'audio/ogg',
-      ];
-      const mimeType = preferredTypes.find((type) =>
-        MediaRecorder.isTypeSupported(type)
-      );
+      const audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+      audioCtxRef.current = audioCtx;
+      sampleRateRef.current = audioCtx.sampleRate;
 
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      const source = audioCtx.createMediaStreamSource(stream);
+      sourceNodeRef.current = source;
 
-      mediaRecorderRef.current = recorder;
+      const numInChannels = Math.min(2, Math.max(1, source.channelCount || 1));
+      pcmChannelsRef.current = Array.from({ length: numInChannels }, () => []);
 
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          chunksRef.current.push(ev.data);
+      const processor = audioCtx.createScriptProcessor(4096, numInChannels, 1);
+      processorNodeRef.current = processor;
+
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
+      silentGainRef.current = silentGain;
+
+      processor.onaudioprocess = (ev) => {
+        if (!recordingSlotRef.current) return;
+        let maxRms = 0;
+        const channelCount = Math.min(numInChannels, ev.inputBuffer.numberOfChannels);
+        for (let ch = 0; ch < channelCount; ch++) {
+          const inputData = ev.inputBuffer.getChannelData(ch);
+          pcmChannelsRef.current[ch].push(new Float32Array(inputData));
+
+          let sumSq = 0;
+          for (let i = 0; i < inputData.length; i += 4) {
+            sumSq += inputData[i] * inputData[i];
+          }
+          const rms = Math.sqrt(sumSq / Math.max(1, Math.ceil(inputData.length / 4)));
+          if (rms > maxRms) maxRms = rms;
         }
+        setMicLevel(Math.min(1, maxRms * 5.5));
       };
 
-      recorder.onstop = async () => {
-        stopRecordingHardware();
-        const recordedType = recorder.mimeType || 'audio/webm';
-        const recordedBlob = new Blob(chunksRef.current, { type: recordedType });
-        setRecordingSlot(null);
-        setRecordingSec(0);
-        if (recordedBlob.size > 0) {
-          await processIncomingBlob(
-            slot,
-            recordedBlob,
-            slot === 'sample' ? 'Mic voice sample' : 'Mic consent clip'
-          );
-        }
-      };
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(audioCtx.destination);
 
+      recordingSlotRef.current = slot;
+      elapsedSecRef.current = 0;
       setRecordingSlot(slot);
       setRecordingSec(0);
-      recorder.start(250);
+      setMicLevel(0);
 
       timerRef.current = window.setInterval(() => {
-        setRecordingSec((prev) => {
-          const next = prev + 1;
-          if (next >= 35) {
-            if (
-              mediaRecorderRef.current &&
-              mediaRecorderRef.current.state === 'recording'
-            ) {
-              mediaRecorderRef.current.stop();
-            }
-          }
-          return next;
-        });
+        const next = elapsedSecRef.current + 1;
+        elapsedSecRef.current = next;
+        setRecordingSec(next);
+        if (next >= 35) {
+          stopRecording();
+        }
       }, 1000);
     } catch (err) {
+      recordingSlotRef.current = null;
       stopRecordingHardware();
       setRecordingSlot(null);
+      setMicLevel(0);
       setLocalError(
         err instanceof Error && err.name === 'NotAllowedError'
           ? 'Microphone permission was denied. Allow microphone access or upload a pre-recorded WAV/MP3 file.'
           : 'Could not access microphone. Please check device permissions or upload an audio file.'
       );
-    }
-  };
-
-  const stopRecording = () => {
-    if (
-      mediaRecorderRef.current &&
-      mediaRecorderRef.current.state === 'recording'
-    ) {
-      mediaRecorderRef.current.stop();
     }
   };
 
@@ -348,48 +463,87 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
         />
 
         {!prepared ? (
-          <div className="flex flex-wrap items-center gap-2">
-            {isRecordingThis ? (
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              {isRecordingThis ? (
+                <button
+                  type="button"
+                  onClick={stopRecording}
+                  className="min-h-[42px] px-3.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  <span className="font-mono tabular-nums">
+                    Stop ({formatTimecode(recordingSec)})
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={disableOtherRecord || isProcessingThis || isCloning}
+                  onClick={() => startRecording(slot)}
+                  className="min-h-[42px] px-3.5 rounded-lg bg-[#1A1E28] hover:bg-[#242B3A] disabled:opacity-40 border border-[#2B3345] text-xs font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
+                >
+                  <Mic className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Record Mic</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={stopRecording}
-                className="min-h-[42px] px-3.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
+                disabled={recordingSlot !== null || isProcessingThis || isCloning}
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[42px] px-3.5 rounded-lg bg-[#1A1E28] hover:bg-[#242B3A] disabled:opacity-40 border border-[#2B3345] text-xs font-medium text-[#CBD5E1] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
               >
-                <Square className="w-3.5 h-3.5 fill-current" />
-                <span className="font-mono tabular-nums">
-                  Stop ({formatTimecode(recordingSec)})
-                </span>
+                {isProcessingThis ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                    <span>Converting to 24kHz WAV…</span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="w-3.5 h-3.5 text-[#94A3B8]" />
+                    <span>Upload Audio</span>
+                  </>
+                )}
               </button>
-            ) : (
-              <button
-                type="button"
-                disabled={disableOtherRecord || isProcessingThis || isCloning}
-                onClick={() => startRecording(slot)}
-                className="min-h-[42px] px-3.5 rounded-lg bg-[#1A1E28] hover:bg-[#242B3A] disabled:opacity-40 border border-[#2B3345] text-xs font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
-              >
-                <Mic className="w-3.5 h-3.5 text-amber-400" />
-                <span>Record Mic</span>
-              </button>
+            </div>
+
+            {isRecordingThis && (
+              <div className="flex items-center gap-2 text-[11px] text-[#94A3B8]">
+                <span className="shrink-0">Mic Level</span>
+                <div className="flex-1 h-2 rounded-full bg-[#141923] overflow-hidden border border-[#222836]">
+                  <div
+                    className="w-full h-full bg-amber-400 origin-left transition-transform duration-75"
+                    style={{ transform: `scaleX(${Math.max(0.04, micLevel)})` }}
+                  />
+                </div>
+              </div>
             )}
 
-            <button
-              type="button"
-              disabled={recordingSlot !== null || isProcessingThis || isCloning}
-              onClick={() => fileInputRef.current?.click()}
-              className="min-h-[42px] px-3.5 rounded-lg bg-[#1A1E28] hover:bg-[#242B3A] disabled:opacity-40 border border-[#2B3345] text-xs font-medium text-[#CBD5E1] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
-            >
-              {isProcessingThis ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
-                  <span>Converting to 24kHz WAV…</span>
-                </>
-              ) : (
-                <>
-                  <Upload className="w-3.5 h-3.5 text-[#94A3B8]" />
-                  <span>Upload Audio</span>
-                </>
-              )}
-            </button>
+            {!isRecordingThis && micDevices.length > 1 && (
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor={`mic-select-${slot}`}
+                  className="text-[11px] text-[#64748B] shrink-0"
+                >
+                  Mic:
+                </label>
+                <select
+                  id={`mic-select-${slot}`}
+                  value={selectedMicId}
+                  onChange={(e) => setSelectedMicId(e.target.value)}
+                  disabled={recordingSlot !== null}
+                  className="flex-1 min-w-0 min-h-[34px] px-2.5 rounded-lg bg-[#141923] border border-[#222836] text-xs text-[#CBD5E1] focus:outline-none focus:border-amber-500"
+                >
+                  <option value="">System Default Microphone</option>
+                  {micDevices.map((dev, idx) => (
+                    <option key={dev.deviceId} value={dev.deviceId}>
+                      {dev.label || `Microphone ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
         ) : (
           <div className="space-y-2">

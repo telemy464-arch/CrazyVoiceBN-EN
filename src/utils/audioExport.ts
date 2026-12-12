@@ -292,9 +292,228 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(parts.join(''));
 }
 
+function downmixChannelsSafely(channels: Float32Array[]): Float32Array {
+  if (channels.length === 0) return new Float32Array(0);
+  if (channels.length === 1) return channels[0].slice();
+
+  const ch0 = channels[0];
+  const ch1 = channels[1];
+  const length = Math.min(ch0.length, ch1.length);
+  const out = new Float32Array(length);
+
+  let sumSq0 = 0;
+  let sumSq1 = 0;
+  let dot = 0;
+  const step = length > 24000 ? Math.floor(length / 24000) : 1;
+
+  for (let i = 0; i < length; i += step) {
+    const a = ch0[i];
+    const b = ch1[i];
+    sumSq0 += a * a;
+    sumSq1 += b * b;
+    dot += a * b;
+  }
+
+  const rms0 = Math.sqrt(sumSq0);
+  const rms1 = Math.sqrt(sumSq1);
+
+  // If one channel carries virtually all signal (common on mono interfaces/headsets), use it directly
+  if (rms0 > rms1 * 4 && rms0 > 0) {
+    for (let i = 0; i < length; i++) out[i] = ch0[i];
+    return out;
+  }
+  if (rms1 > rms0 * 4 && rms1 > 0) {
+    for (let i = 0; i < length; i++) out[i] = ch1[i];
+    return out;
+  }
+
+  // If stereo channels are out-of-phase, summing (L+R)/2 cancels out the voice and leaves buzz
+  const denom = rms0 * rms1;
+  const correlation = denom > 1e-9 ? dot / denom : 1;
+  if (correlation < -0.25) {
+    if (rms0 >= rms1) {
+      for (let i = 0; i < length; i++) out[i] = ch0[i];
+    } else {
+      for (let i = 0; i < length; i++) out[i] = ch1[i];
+    }
+    return out;
+  }
+
+  const scale = 1 / channels.length;
+  for (let c = 0; c < channels.length; c++) {
+    const src = channels[c];
+    for (let i = 0; i < length; i++) {
+      out[i] += src[i] * scale;
+    }
+  }
+  return out;
+}
+
+function removeDcAndSubsonicHum(samples: Float32Array, sampleRate: number): Float32Array {
+  if (samples.length === 0) return samples;
+
+  let mean = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i];
+    mean += Number.isFinite(v) ? v : 0;
+  }
+  mean /= samples.length;
+
+  // 1-pole high-pass filter (~75 Hz) strips electrical 50/60 Hz hum & mic rumble without affecting voice
+  const rc = 1 / (2 * Math.PI * 75);
+  const dt = 1 / Math.max(8000, sampleRate);
+  const alpha = rc / (rc + dt);
+
+  const out = new Float32Array(samples.length);
+  let prevX = 0;
+  let prevY = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const raw = samples[i];
+    const x = (Number.isFinite(raw) ? raw : 0) - mean;
+    const y = alpha * (prevY + x - prevX);
+    prevX = x;
+    prevY = y;
+    out[i] = y;
+  }
+  return out;
+}
+
+function resampleToTargetRate(
+  samples: Float32Array,
+  sourceRate: number,
+  targetRate: number
+): Float32Array {
+  if (samples.length === 0 || sourceRate <= 0) return new Float32Array(0);
+  if (sourceRate === targetRate) return samples;
+
+  const ratio = sourceRate / targetRate;
+  const outputLength = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outputLength);
+
+  if (ratio > 1) {
+    // Downsampling: average window around source position for simple anti-aliasing + linear blend
+    const halfWin = Math.max(1, Math.floor(ratio * 0.5));
+    for (let i = 0; i < outputLength; i++) {
+      const center = i * ratio;
+      const start = Math.max(0, Math.floor(center) - halfWin);
+      const end = Math.min(samples.length - 1, Math.ceil(center) + halfWin);
+      let acc = 0;
+      let count = 0;
+      for (let j = start; j <= end; j++) {
+        acc += samples[j];
+        count++;
+      }
+      out[i] = count > 0 ? acc / count : 0;
+    }
+    return out;
+  }
+
+  for (let i = 0; i < outputLength; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const s0 = samples[Math.min(idx, samples.length - 1)];
+    const s1 = samples[Math.min(idx + 1, samples.length - 1)];
+    out[i] = s0 + (s1 - s0) * frac;
+  }
+  return out;
+}
+
+function normalizeSpeechLevel(samples: Float32Array): {
+  normalized: Float32Array;
+  peak: number;
+  rms: number;
+} {
+  let peak = 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.abs(samples[i]);
+    if (v > peak) peak = v;
+    sumSq += v * v;
+  }
+  const rms = Math.sqrt(sumSq / Math.max(1, samples.length));
+
+  if (peak <= 1e-6) {
+    return { normalized: samples, peak, rms };
+  }
+
+  // Boost quiet microphone recordings safely up to ~-1.4 dBFS (0.85 peak), capping gain at 16x
+  const targetPeak = 0.85;
+  const gain = peak < targetPeak ? Math.min(16, targetPeak / peak) : Math.min(1, targetPeak / peak);
+
+  const out = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const boosted = samples[i] * gain;
+    out[i] = Math.max(-0.98, Math.min(0.98, boosted));
+  }
+  return { normalized: out, peak, rms };
+}
+
 /**
- * Decodes any browser-supported audio file or microphone recording and resamples
- * it to 24kHz, mono, 16-bit signed little-endian RIFF WAV for Gemini Voice Cloning.
+ * Cleans, downmixes, filters 50/60Hz hum, normalizes volume, and resamples
+ * Float32 PCM channels to 24kHz mono 16-bit signed little-endian RIFF WAV.
+ */
+export function encodePcmChannelsTo24kMonoWav(
+  channels: Float32Array[],
+  sourceSampleRate: number
+): {
+  wavBlob: Blob;
+  wavUrl: string;
+  base64: string;
+  durationSec: number;
+  inputPeak: number;
+} {
+  const mono = downmixChannelsSafely(channels);
+  const rawDuration = sourceSampleRate > 0 ? mono.length / sourceSampleRate : 0;
+
+  if (!Number.isFinite(rawDuration) || rawDuration < 1.2) {
+    throw new Error(
+      'Audio clip is too short (under 1.2 seconds). Please record or upload at least 2 seconds of speech.'
+    );
+  }
+
+  const maxSourceSamples = Math.min(mono.length, Math.ceil(45 * sourceSampleRate));
+  const trimmed = mono.subarray(0, maxSourceSamples);
+  const cappedDuration = trimmed.length / sourceSampleRate;
+
+  const cleaned = removeDcAndSubsonicHum(trimmed, sourceSampleRate);
+  const targetSampleRate = 24000;
+  const resampled = resampleToTargetRate(cleaned, sourceSampleRate, targetSampleRate);
+  const { normalized, peak } = normalizeSpeechLevel(resampled);
+
+  if (peak < 0.0005) {
+    throw new Error(
+      'Microphone captured silence or dead input. Check that the right microphone is selected, unmuted, and allowed in your browser.'
+    );
+  }
+
+  const pcmBytes = new Uint8Array(normalized.length * 2);
+  const pcmView = new DataView(pcmBytes.buffer);
+  for (let i = 0; i < normalized.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, normalized[i]));
+    const int16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    pcmView.setInt16(i * 2, int16, true);
+  }
+
+  const wavBytes = wrapRawPcmAsWav(pcmBytes, targetSampleRate, 1, 16);
+  const wavArrayBuffer = new ArrayBuffer(wavBytes.byteLength);
+  new Uint8Array(wavArrayBuffer).set(wavBytes);
+  const wavBlob = new Blob([wavArrayBuffer], { type: 'audio/wav' });
+  const wavUrl = URL.createObjectURL(wavBlob);
+  const base64 = uint8ToBase64(wavBytes);
+
+  return {
+    wavBlob,
+    wavUrl,
+    base64,
+    durationSec: cappedDuration,
+    inputPeak: peak,
+  };
+}
+
+/**
+ * Decodes any browser-supported audio file and converts it cleanly
+ * to 24kHz, mono, 16-bit signed little-endian RIFF WAV.
  */
 export async function convertAudioBlobTo24kMonoWav(inputBlob: Blob): Promise<{
   wavBlob: Blob;
@@ -323,61 +542,16 @@ export async function convertAudioBlobTo24kMonoWav(inputBlob: Blob): Promise<{
     await audioCtx.close().catch(() => undefined);
   }
 
-  if (!Number.isFinite(decoded.duration) || decoded.duration < 1.2) {
-    throw new Error(
-      'Audio clip is too short (under 1.2 seconds). Please provide a clearer voice sample.'
-    );
-  }
-
-  const targetSampleRate = 24000;
-  // Cap at 45 seconds to keep upload fast and well within API limits
-  const cappedDuration = Math.min(decoded.duration, 45);
-  const frameCount = Math.max(1, Math.ceil(cappedDuration * targetSampleRate));
-  const offline = new OfflineAudioContext(1, frameCount, targetSampleRate);
-
-  // Downmix multi-channel source cleanly into mono buffer
-  const sourceLength = Math.min(
-    decoded.length,
-    Math.ceil(cappedDuration * decoded.sampleRate)
-  );
-  const monoBuffer = offline.createBuffer(1, sourceLength, decoded.sampleRate);
-  const monoData = monoBuffer.getChannelData(0);
-
+  const channels: Float32Array[] = [];
   for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
-    const channelData = decoded.getChannelData(ch);
-    const scale = 1 / decoded.numberOfChannels;
-    for (let i = 0; i < sourceLength; i++) {
-      monoData[i] += channelData[i] * scale;
-    }
+    channels.push(decoded.getChannelData(ch));
   }
 
-  const sourceNode = offline.createBufferSource();
-  sourceNode.buffer = monoBuffer;
-  sourceNode.connect(offline.destination);
-  sourceNode.start(0);
-
-  const resampled = await offline.startRendering();
-  const floatSamples = resampled.getChannelData(0);
-
-  const pcmBytes = new Uint8Array(floatSamples.length * 2);
-  const pcmView = new DataView(pcmBytes.buffer);
-  for (let i = 0; i < floatSamples.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, floatSamples[i]));
-    const int16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-    pcmView.setInt16(i * 2, int16, true);
-  }
-
-  const wavBytes = wrapRawPcmAsWav(pcmBytes, targetSampleRate, 1, 16);
-  const wavArrayBuffer = new ArrayBuffer(wavBytes.byteLength);
-  new Uint8Array(wavArrayBuffer).set(wavBytes);
-  const wavBlob = new Blob([wavArrayBuffer], { type: 'audio/wav' });
-  const wavUrl = URL.createObjectURL(wavBlob);
-  const base64 = uint8ToBase64(wavBytes);
-
+  const result = encodePcmChannelsTo24kMonoWav(channels, decoded.sampleRate);
   return {
-    wavBlob,
-    wavUrl,
-    base64,
-    durationSec: cappedDuration,
+    wavBlob: result.wavBlob,
+    wavUrl: result.wavUrl,
+    base64: result.base64,
+    durationSec: result.durationSec,
   };
 }

@@ -4,7 +4,7 @@ import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth, type DecodedIdToken } from 'firebase-admin/auth';
 
@@ -170,6 +170,11 @@ interface DialogueTurn {
   text: string;
 }
 
+interface CustomVoiceDesignSpec {
+  baseVoiceName?: unknown;
+  personaDirection?: unknown;
+}
+
 interface TtsRequestBody {
   script?: unknown;
   language?: unknown;
@@ -180,13 +185,38 @@ interface TtsRequestBody {
   speaker2Voice?: unknown;
   speaker1Label?: unknown;
   speaker2Label?: unknown;
+  speaker1Design?: CustomVoiceDesignSpec;
+  speaker2Design?: CustomVoiceDesignSpec;
 }
 
 interface CloneVoiceRequestBody {
   name?: unknown;
   language?: unknown;
+  mode?: unknown;
   sourceAudioBase64?: unknown;
   consentAudioBase64?: unknown;
+}
+
+const VOICE_MATCHING_CATALOG = [
+  'Male: Puck (Bright & Upbeat), Fenrir (Excitable & Punchy), Charon (Deep & Informative), Orus (Firm & Confident), Iapetus (Clear & Steady), Sadachbia (Lively & Energetic), Rasalgethi (Informative Pro), Algieba (Smooth & Resonant Baritone), Algenib (Gravelly & Textured), Achird (Friendly & Soft), Sadaltager (Knowledgeable), Schedar (Even & Balanced), Umbriel (Easy-going), Alnilam (Firm & Direct), Enceladus (Breathy & Intimate), Zubenelgenubi (Relaxed & Casual)',
+  'Female: Kore (Firm & Crystal-Clear), Zephyr (Bright & Expressive), Aoede (Warm & Breezy), Leda (Vibrant & Youthful), Sulafat (Warm & Natural), Vindemiatrix (Gentle & Poetic), Erinome (Crisp & Articulate), Laomedeia (Upbeat & Energetic), Achernar (Soft & High-Pitched), Autonoe (Bright & Polished), Callirrhoe (Easy-going & Calm), Despina (Smooth & Silky), Gacrux (Mature & Grounded), Pulcherrima (Forward & Confident)',
+].join('\n');
+
+function getStandardGenAIClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Please verify your API key in Settings > Secrets.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
 }
 
 function getGenAIClient(): GoogleGenAI {
@@ -211,12 +241,21 @@ function isClonedVoiceId(voiceId: string): boolean {
   return voiceId.startsWith('voice_') || voiceId.startsWith('voicekey_');
 }
 
+function isFreeDesignVoiceId(voiceId: string): boolean {
+  return voiceId.startsWith('vdesign_');
+}
+
 interface ResolvedVoice {
   apiVoiceId: string;
   personaDirection?: string;
+  useDesignModel?: boolean;
 }
 
-function resolveVoiceSelection(raw: unknown, fallback: string): ResolvedVoice {
+function resolveVoiceSelection(
+  raw: unknown,
+  fallback: string,
+  designSpec?: CustomVoiceDesignSpec
+): ResolvedVoice {
   if (typeof raw !== 'string') {
     return { apiVoiceId: fallback };
   }
@@ -228,11 +267,26 @@ function resolveVoiceSelection(raw: unknown, fallback: string): ResolvedVoice {
       personaDirection: banglaSpec.personaDirection,
     };
   }
+  if (isFreeDesignVoiceId(trimmed) && designSpec) {
+    const baseName =
+      typeof designSpec.baseVoiceName === 'string' ? designSpec.baseVoiceName.trim() : '';
+    const persona =
+      typeof designSpec.personaDirection === 'string'
+        ? designSpec.personaDirection.trim().slice(0, 600)
+        : '';
+    if (ALLOWED_VOICES.has(baseName)) {
+      return {
+        apiVoiceId: baseName,
+        personaDirection: persona || undefined,
+        useDesignModel: true,
+      };
+    }
+  }
   if (ALLOWED_VOICES.has(trimmed)) {
     return { apiVoiceId: trimmed };
   }
   if (isClonedVoiceId(trimmed) && trimmed.length <= 512) {
-    return { apiVoiceId: trimmed };
+    return { apiVoiceId: trimmed, useDesignModel: true };
   }
   return { apiVoiceId: fallback };
 }
@@ -376,7 +430,7 @@ function extractErrorDetails(err: unknown): { status: number; message: string; r
     return {
       status: 403,
       message:
-        'Gemini API authentication or permission check failed. Voice cloning requires a billing-enabled Gemini API key in Settings > Secrets.',
+        'Gemini API authentication or permission check failed. Exact Google voice replication requires a billing-enabled Gemini API key in Settings > Secrets, or use Free Voice Match mode instead.',
       retryable: false,
     };
   }
@@ -469,7 +523,7 @@ async function startServer() {
     }
   });
 
-  // Create a replicated (cloned) voice using reference + consent 24kHz WAV audio
+  // Create a cloned voice: 'free_design' (default, free-tier audio analysis + Voice Design) or 'replicated' (requires billing key)
   app.post('/api/voices/clone', requireGoogleAuth, async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as CloneVoiceRequestBody;
     const name =
@@ -477,6 +531,7 @@ async function startServer() {
         ? body.name.trim().slice(0, 60)
         : '';
     const language = body.language === 'en' ? 'en' : 'bn';
+    const mode = body.mode === 'replicated' ? 'replicated' : 'free_design';
     const sourceAudioBase64 =
       typeof body.sourceAudioBase64 === 'string' ? body.sourceAudioBase64.trim() : '';
     const consentAudioBase64 =
@@ -492,9 +547,101 @@ async function startServer() {
       });
       return;
     }
+
+    if (mode === 'free_design') {
+      try {
+        const ai = getStandardGenAIClient();
+        const analysisResponse = await generateWithRetry(() =>
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'audio/wav',
+                    data: sourceAudioBase64,
+                  },
+                },
+                {
+                  text: `Analyze this speaker's voice carefully so we can recreate a close vocal match using Gemini Voice Design TTS.
+Target language for generated speech: ${language === 'bn' ? 'Bengali (Bangla)' : 'English'}.
+Choose the SINGLE closest matching base voice from this exact catalog:
+${VOICE_MATCHING_CATALOG}
+
+Return JSON with:
+1. matchedBaseVoice: exact voice name from the catalog above (e.g., "Puck", "Sulafat").
+2. gender: "Male" or "Female".
+3. personaDirection: a concise, vivid vocal direction (under 450 characters) capturing the speaker's pitch register, timbre/warmth, speaking speed, cadence, vocal energy, breathiness, and articulation style so TTS mimics their delivery.`,
+                },
+              ],
+            },
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  matchedBaseVoice: { type: Type.STRING },
+                  gender: { type: Type.STRING },
+                  personaDirection: { type: Type.STRING },
+                },
+              },
+            },
+          })
+        );
+
+        const rawJson = (analysisResponse.text ?? '{}').trim();
+        let parsed: {
+          matchedBaseVoice?: unknown;
+          gender?: unknown;
+          personaDirection?: unknown;
+        } = {};
+        try {
+          parsed = JSON.parse(rawJson) as typeof parsed;
+        } catch {
+          parsed = {};
+        }
+
+        const candidateVoice =
+          typeof parsed.matchedBaseVoice === 'string' ? parsed.matchedBaseVoice.trim() : '';
+        const isFemale =
+          typeof parsed.gender === 'string' && parsed.gender.toLowerCase().includes('female');
+        const baseVoiceName = ALLOWED_VOICES.has(candidateVoice)
+          ? candidateVoice
+          : isFemale
+            ? 'Sulafat'
+            : 'Puck';
+
+        const rawPersona =
+          typeof parsed.personaDirection === 'string' && parsed.personaDirection.trim().length > 0
+            ? parsed.personaDirection.trim().slice(0, 500)
+            : `Voice persona modeled after ${name}: expressive, natural pitch contour, crisp articulation, and engaging broadcast pacing.`;
+
+        const designId = `vdesign_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+        res.json({
+          voice: {
+            id: designId,
+            name,
+            language,
+            createdAt: Date.now(),
+            stored: true,
+            cloneMode: 'free_design',
+            baseVoiceName,
+            personaDirection: rawPersona,
+          },
+        });
+        return;
+      } catch (err) {
+        const details = extractErrorDetails(err);
+        console.error('[Free Voice Design Clone Error]', details.status, details.message);
+        res.status(details.status).json({ error: details.message });
+        return;
+      }
+    }
+
     if (!consentAudioBase64) {
       res.status(400).json({
-        error: 'Please record or upload the spoken consent verification clip before cloning.',
+        error: 'Please record or upload the spoken consent verification clip before exact Google voice replication.',
       });
       return;
     }
@@ -555,6 +702,7 @@ async function startServer() {
           createdAt: Date.now(),
           expireTime: created.expire_time,
           stored,
+          cloneMode: 'replicated',
         },
       });
     } catch (err) {
@@ -613,8 +761,16 @@ async function startServer() {
       typeof body.customTone === 'string' ? body.customTone.slice(0, 500) : '';
     const voiceMode = body.voiceMode === 'dual' ? 'dual' : 'single';
 
-    const speaker1Resolved = resolveVoiceSelection(body.speaker1Voice, 'Sulafat');
-    const speaker2Resolved = resolveVoiceSelection(body.speaker2Voice, 'Iapetus');
+    const speaker1Resolved = resolveVoiceSelection(
+      body.speaker1Voice,
+      'Sulafat',
+      body.speaker1Design
+    );
+    const speaker2Resolved = resolveVoiceSelection(
+      body.speaker2Voice,
+      'Iapetus',
+      body.speaker2Design
+    );
 
     const label1 =
       typeof body.speaker1Label === 'string' && body.speaker1Label.trim().length > 0
@@ -711,10 +867,11 @@ async function startServer() {
         return;
       }
 
-      // Cloned voices use flagship gemini-3.8-flash-tts; prebuilt single voice uses fast gemini-3.8-flash-lite-tts
-      const model = isClonedVoiceId(speaker1Resolved.apiVoiceId)
-        ? 'gemini-3.8-flash-tts'
-        : 'gemini-3.8-flash-lite-tts';
+      // Cloned & Voice Design voices use flagship gemini-3.8-flash-tts; prebuilt single voice uses fast gemini-3.8-flash-lite-tts
+      const model =
+        speaker1Resolved.useDesignModel || isClonedVoiceId(speaker1Resolved.apiVoiceId)
+          ? 'gemini-3.8-flash-tts'
+          : 'gemini-3.8-flash-lite-tts';
 
       const response = await generateWithRetry(() =>
         ai.models.generateContent({

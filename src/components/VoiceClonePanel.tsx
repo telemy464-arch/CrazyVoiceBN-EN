@@ -12,10 +12,12 @@ import {
 } from 'lucide-react';
 import type { CloneVoiceInput } from '../hooks/useGeminiTts';
 import {
+  isFreeDesignVoiceId,
   MANDATORY_CONSENT_PHRASE,
   type ClonedVoice,
   type LanguageId,
   type SpeakerVoiceId,
+  type VoiceCloneMode,
   type VoiceMode,
 } from '../types/tts';
 import { convertAudioBlobTo24kMonoWav, formatTimecode } from '../utils/audioExport';
@@ -60,6 +62,7 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
   onAssignSpeaker2,
   onClose,
 }) => {
+  const [cloneMode, setCloneMode] = useState<VoiceCloneMode>('free_design');
   const [voiceName, setVoiceName] = useState<string>('');
   const [sampleAudio, setSampleAudio] = useState<PreparedAudioSlot | null>(null);
   const [consentAudio, setConsentAudio] = useState<PreparedAudioSlot | null>(null);
@@ -269,7 +272,8 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
     }
   };
 
-  const handleCreateClone = async () => {
+  const handleCreateClone = async (overrideMode?: VoiceCloneMode) => {
+    const activeMode = overrideMode ?? cloneMode;
     setLocalError(null);
     onClearCloneError();
     setSuccessNotice(null);
@@ -283,7 +287,7 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
       setLocalError('Record or upload a reference voice sample first.');
       return;
     }
-    if (!consentAudio) {
+    if (activeMode === 'replicated' && !consentAudio) {
       setLocalError('Record or upload the consent verification clip first.');
       return;
     }
@@ -291,15 +295,20 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
     const created = await onCreateClone({
       name: trimmedName,
       language,
+      mode: activeMode,
       sourceAudioBase64: sampleAudio.base64,
-      consentAudioBase64: consentAudio.base64,
+      consentAudioBase64: activeMode === 'replicated' ? consentAudio?.base64 : undefined,
     });
 
     if (created) {
       setVoiceName('');
       setPreparedSlot('sample', null);
       setPreparedSlot('consent', null);
-      setSuccessNotice(`"${created.name}" cloned and selected as Speaker 1.`);
+      setSuccessNotice(
+        created.cloneMode === 'free_design'
+          ? `"${created.name}" created (Free Voice Style Match · Base: ${created.baseVoiceName}) and selected as Speaker 1.`
+          : `"${created.name}" cloned and selected as Speaker 1.`
+      );
     }
   };
 
@@ -453,7 +462,13 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
                       <span aria-hidden="true" className="mx-1.5">
                         ·
                       </span>
-                      <span>{voice.stored ? 'Saved in project' : 'Session key'}</span>
+                      <span>
+                        {voice.cloneMode === 'free_design' || isFreeDesignVoiceId(voice.id)
+                          ? `Free Voice Style${voice.baseVoiceName ? ` (${voice.baseVoiceName})` : ''}`
+                          : voice.stored
+                            ? 'Google Cloud Clone'
+                            : 'Session key'}
+                      </span>
                     </div>
                   </div>
 
@@ -510,6 +525,55 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
       {/* New Voice Clone Form */}
       <div className="space-y-3">
         <div>
+          <label className="block text-xs font-semibold text-[#CBD5E1] mb-1.5">
+            Cloning Mode
+          </label>
+          <div
+            role="radiogroup"
+            aria-label="Voice Cloning Mode"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1 rounded-xl bg-[#0D1016] border border-[#222836]"
+          >
+            <button
+              type="button"
+              role="radio"
+              aria-checked={cloneMode === 'free_design'}
+              onClick={() => {
+                setCloneMode('free_design');
+                setLocalError(null);
+                onClearCloneError();
+              }}
+              className={`min-h-[42px] px-3 py-1.5 rounded-lg text-left transition-colors ${
+                cloneMode === 'free_design'
+                  ? 'bg-[#1E2432] text-amber-400 shadow-sm'
+                  : 'text-[#94A3B8] hover:text-[#F3F5F8]'
+              }`}
+            >
+              <div className="text-xs font-semibold">Free Voice Match (Recommended)</div>
+              <div className="text-[11px] opacity-80">1 audio clip · No billing needed</div>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={cloneMode === 'replicated'}
+              onClick={() => {
+                setCloneMode('replicated');
+                setLocalError(null);
+                onClearCloneError();
+              }}
+              className={`min-h-[42px] px-3 py-1.5 rounded-lg text-left transition-colors ${
+                cloneMode === 'replicated'
+                  ? 'bg-[#1E2432] text-amber-400 shadow-sm'
+                  : 'text-[#94A3B8] hover:text-[#F3F5F8]'
+              }`}
+            >
+              <div className="text-xs font-semibold">Exact Google Replication</div>
+              <div className="text-[11px] opacity-80">Consent clip + billing API key</div>
+            </button>
+          </div>
+        </div>
+
+        <div>
           <label
             htmlFor="clone-voice-name"
             className="block text-xs font-semibold text-[#CBD5E1] mb-1.5"
@@ -533,50 +597,69 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
         {renderSlotControls(
           'sample',
           '1. Reference Voice Sample (10–30s)',
-          'Record or upload clean speech in the voice you want to clone (Bangla or English).',
+          cloneMode === 'free_design'
+            ? 'Record or upload speech in any voice — AI matches its tone, pitch & delivery for free.'
+            : 'Record or upload clean speech in the voice you want to clone (Bangla or English).',
           sampleAudio,
           sampleInputRef
         )}
 
-        <div className="space-y-2">
-          <div className="rounded-xl bg-[#141923] border border-[#262C3A] p-3">
-            <div className="text-[11px] font-semibold text-amber-400 mb-1">
-              Mandatory Consent Statement (Read Aloud)
+        {cloneMode === 'replicated' && (
+          <div className="space-y-2">
+            <div className="rounded-xl bg-[#141923] border border-[#262C3A] p-3">
+              <div className="text-[11px] font-semibold text-amber-400 mb-1">
+                Mandatory Consent Statement (Read Aloud)
+              </div>
+              <p className="text-xs text-[#E2E8F0] leading-relaxed select-all">
+                &ldquo;{MANDATORY_CONSENT_PHRASE}&rdquo;
+              </p>
             </div>
-            <p className="text-xs text-[#E2E8F0] leading-relaxed select-all">
-              &ldquo;{MANDATORY_CONSENT_PHRASE}&rdquo;
-            </p>
-          </div>
 
-          {renderSlotControls(
-            'consent',
-            '2. Spoken Consent Clip (Same Speaker)',
-            'Record or upload the same speaker reading the consent sentence above.',
-            consentAudio,
-            consentInputRef
-          )}
-        </div>
+            {renderSlotControls(
+              'consent',
+              '2. Spoken Consent Clip (Same Speaker)',
+              'Record or upload the same speaker reading the consent sentence above.',
+              consentAudio,
+              consentInputRef
+            )}
+          </div>
+        )}
 
         {activeError && (
           <div
             role="alert"
-            className="rounded-xl bg-red-950/40 border border-red-500/40 p-3 flex items-start gap-2.5"
+            className="rounded-xl bg-red-950/40 border border-red-500/40 p-3 space-y-2.5"
           >
-            <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-            <p className="min-w-0 flex-1 text-xs text-red-200/90 leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-              {activeError}
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                setLocalError(null);
-                onClearCloneError();
-              }}
-              aria-label="Dismiss clone error"
-              className="min-h-[28px] min-w-[28px] rounded-md text-red-300 hover:text-red-100 inline-flex items-center justify-center shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <p className="min-w-0 flex-1 text-xs text-red-200/90 leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                {activeError}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setLocalError(null);
+                  onClearCloneError();
+                }}
+                aria-label="Dismiss clone error"
+                className="min-h-[28px] min-w-[28px] rounded-md text-red-300 hover:text-red-100 inline-flex items-center justify-center shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {cloneMode === 'replicated' && sampleAudio && activeError.toLowerCase().includes('billing') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCloneMode('free_design');
+                  void handleCreateClone('free_design');
+                }}
+                className="min-h-[36px] px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/50 text-xs font-semibold text-amber-300 transition-colors"
+              >
+                Create with Free Voice Match Instead
+              </button>
+            )}
           </div>
         )}
 
@@ -598,20 +681,28 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
             recordingSlot !== null ||
             !voiceName.trim() ||
             !sampleAudio ||
-            !consentAudio
+            (cloneMode === 'replicated' && !consentAudio)
           }
-          onClick={handleCreateClone}
+          onClick={() => void handleCreateClone()}
           className="w-full min-h-[46px] px-4 rounded-xl bg-[#1E2432] hover:bg-[#273042] disabled:opacity-45 disabled:cursor-not-allowed border border-amber-500/50 text-amber-300 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
         >
           {isCloning ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Cloning Voice Profile…</span>
+              <span>
+                {cloneMode === 'free_design'
+                  ? 'Analyzing & Matching Voice…'
+                  : 'Cloning Voice Profile…'}
+              </span>
             </>
           ) : (
             <>
               <UserCheck className="w-4 h-4" />
-              <span>Create Voice Clone</span>
+              <span>
+                {cloneMode === 'free_design'
+                  ? 'Create Free Voice Match'
+                  : 'Create Voice Clone'}
+              </span>
             </>
           )}
         </button>

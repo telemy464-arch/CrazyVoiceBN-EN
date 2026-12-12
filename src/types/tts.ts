@@ -48,13 +48,18 @@ export type BanglaVoiceModelId =
 
 export type SpeakerVoiceId = BanglaVoiceModelId | GeminiVoiceName | string;
 
+export type VoiceCloneMode = 'free_design' | 'replicated';
+
 export interface ClonedVoice {
-  id: string; // Gemini voice_... or voicekey_... identifier
+  id: string; // Gemini voice_... / voicekey_... OR free vdesign_... identifier
   name: string;
   language: LanguageId;
   createdAt: number;
   expireTime?: string;
   stored: boolean;
+  cloneMode?: VoiceCloneMode;
+  baseVoiceName?: GeminiVoiceName;
+  personaDirection?: string;
 }
 
 export interface SrtSettings {
@@ -104,6 +109,11 @@ export interface VoicePreset {
   bestFor: string;
 }
 
+export interface CustomVoiceDesignSpec {
+  baseVoiceName: string;
+  personaDirection: string;
+}
+
 export interface GenerateTtsRequest {
   script: string;
   language: LanguageId;
@@ -114,6 +124,8 @@ export interface GenerateTtsRequest {
   speaker2Voice?: SpeakerVoiceId;
   speaker1Label?: string;
   speaker2Label?: string;
+  speaker1Design?: CustomVoiceDesignSpec;
+  speaker2Design?: CustomVoiceDesignSpec;
 }
 
 export interface GenerateTtsResponse {
@@ -149,6 +161,10 @@ export const MANDATORY_CONSENT_PHRASE =
 
 export function isClonedVoiceId(voiceId: string): boolean {
   return voiceId.startsWith('voice_') || voiceId.startsWith('voicekey_');
+}
+
+export function isFreeDesignVoiceId(voiceId: string): boolean {
+  return voiceId.startsWith('vdesign_');
 }
 
 export const LANGUAGE_OPTIONS: LanguageOption[] = [

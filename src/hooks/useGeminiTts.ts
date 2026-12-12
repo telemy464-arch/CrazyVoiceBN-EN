@@ -12,6 +12,7 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   DEFAULT_SRT_SETTINGS,
   findVoicePreset,
+  isFreeDesignVoiceId,
   LANGUAGE_OPTIONS,
   SAMPLE_SCRIPTS,
   TONE_PRESETS,
@@ -23,6 +24,7 @@ import {
   type SrtSettings,
   type TonePresetId,
   type VoiceClip,
+  type VoiceCloneMode,
   type VoiceMode,
 } from '../types/tts';
 import {
@@ -45,8 +47,9 @@ const CLONED_VOICES_STORAGE_KEY = 'voiceover_studio_cloned_voices_v1';
 export interface CloneVoiceInput {
   name: string;
   language: LanguageId;
+  mode: VoiceCloneMode;
   sourceAudioBase64: string;
-  consentAudioBase64: string;
+  consentAudioBase64?: string;
 }
 
 export interface UseGeminiTtsReturn {
@@ -205,7 +208,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         setClonedVoices((prev) => {
           const map = new Map<string, ClonedVoice>();
           prev.forEach((v) => {
-            if (!v.stored) map.set(v.id, v);
+            if (!v.stored || v.cloneMode === 'free_design' || isFreeDesignVoiceId(v.id)) {
+              map.set(v.id, v);
+            }
           });
           remoteVoices.forEach((v) => map.set(v.id, v));
           const merged = Array.from(map.values()).sort(
@@ -504,6 +509,25 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     setError(null);
 
     try {
+      const cloned1 = clonedVoices.find((v) => v.id === speaker1Voice);
+      const cloned2 =
+        voiceMode === 'dual' ? clonedVoices.find((v) => v.id === speaker2Voice) : undefined;
+
+      const speaker1Design =
+        cloned1?.baseVoiceName && cloned1.personaDirection
+          ? {
+              baseVoiceName: cloned1.baseVoiceName,
+              personaDirection: cloned1.personaDirection,
+            }
+          : undefined;
+      const speaker2Design =
+        cloned2?.baseVoiceName && cloned2.personaDirection
+          ? {
+              baseVoiceName: cloned2.baseVoiceName,
+              personaDirection: cloned2.personaDirection,
+            }
+          : undefined;
+
       const response = await fetchWithGoogleAuth('/api/tts', {
         method: 'POST',
         headers: {
@@ -519,6 +543,8 @@ export function useGeminiTts(): UseGeminiTtsReturn {
           speaker2Voice: voiceMode === 'dual' ? speaker2Voice : undefined,
           speaker1Label: 'Speaker 1',
           speaker2Label: 'Speaker 2',
+          speaker1Design,
+          speaker2Design,
         }),
       });
 
@@ -621,6 +647,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     voiceMode,
     speaker1Voice,
     speaker2Voice,
+    clonedVoices,
     srtSettings,
     resolveSpeakerDisplayName,
     fetchWithGoogleAuth,

@@ -50,6 +50,36 @@ import {
 } from '../utils/srtGenerator';
 
 const CLONED_VOICES_STORAGE_KEY = 'voiceover_studio_cloned_voices_v1';
+const CUSTOM_API_KEY_STORAGE_PREFIX = 'voiceover_custom_gemini_key_v1';
+
+function getCustomApiKeyStorageKey(uid?: string | null): string {
+  return uid ? `${CUSTOM_API_KEY_STORAGE_PREFIX}_${uid}` : CUSTOM_API_KEY_STORAGE_PREFIX;
+}
+
+function readStoredCustomApiKey(uid?: string | null): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const val = window.localStorage.getItem(getCustomApiKeyStorageKey(uid));
+    return typeof val === 'string' ? val.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function persistCustomApiKey(uid: string | null | undefined, apiKey: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const storageKey = getCustomApiKeyStorageKey(uid);
+    const trimmed = apiKey.trim();
+    if (trimmed) {
+      window.localStorage.setItem(storageKey, trimmed);
+    } else {
+      window.localStorage.removeItem(storageKey);
+    }
+  } catch {
+    // Ignore storage access errors gracefully
+  }
+}
 
 export interface CloneVoiceInput {
   name: string;
@@ -116,6 +146,10 @@ export interface UseGeminiTtsReturn {
   updateClipSrtText: (clipId: string, nextRawSrt: string) => void;
   removeClip: (clipId: string) => void;
   clearHistory: () => void;
+  customApiKey: string;
+  hasCustomApiKey: boolean;
+  saveCustomApiKey: (nextKey: string) => void;
+  clearCustomApiKey: () => void;
 }
 
 function makeScriptSignature(script: string, voiceMode: VoiceMode, language: LanguageId): string {
@@ -186,6 +220,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [autoPlayNonce, setAutoPlayNonce] = useState<number>(0);
   const [encodingMp3Id, setEncodingMp3Id] = useState<string | null>(null);
+  const [customApiKey, setCustomApiKeyState] = useState<string>(() =>
+    readStoredCustomApiKey(user?.uid)
+  );
 
   useAutoUpdateBusy(
     'tts-busy',
@@ -222,7 +259,28 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       setAnalyzedSignature(null);
       setEmotionAnalysisError(null);
       takeCounterRef.current = 0;
+      setCustomApiKeyState(readStoredCustomApiKey(nextUid));
     }
+  }, [user?.uid]);
+
+  const saveCustomApiKey = useCallback(
+    (nextKey: string) => {
+      const cleaned = nextKey.trim();
+      persistCustomApiKey(user?.uid, cleaned);
+      setCustomApiKeyState(cleaned);
+      setError(null);
+      setCloneError(null);
+      setEmotionAnalysisError(null);
+    },
+    [user?.uid]
+  );
+
+  const clearCustomApiKey = useCallback(() => {
+    persistCustomApiKey(user?.uid, '');
+    setCustomApiKeyState('');
+    setError(null);
+    setCloneError(null);
+    setEmotionAnalysisError(null);
   }, [user?.uid]);
 
   useEffect(() => {
@@ -236,10 +294,15 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         const token = await getIdToken();
         if (!token || cancelled) return;
 
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+        };
+        if (customApiKey) {
+          headers['X-Custom-Gemini-Key'] = customApiKey;
+        }
+
         const res = await fetch('/api/voices', {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
+          headers,
         });
         if (!res.ok || cancelled) return;
         const data = await res.json();
@@ -269,7 +332,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     return () => {
       cancelled = true;
     };
-  }, [user?.uid, getIdToken]);
+  }, [user?.uid, getIdToken, customApiKey]);
 
   const isUntouchedSample = useCallback((text: string): boolean => {
     const trimmed = text.trim();
@@ -363,13 +426,21 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         );
       }
 
-      const buildInit = (authToken: string): RequestInit => ({
-        ...init,
-        headers: {
-          ...(init.headers ?? {}),
+      const buildInit = (authToken: string): RequestInit => {
+        const extraHeaders: Record<string, string> = {
           Authorization: `Bearer ${authToken}`,
-        },
-      });
+        };
+        if (customApiKey) {
+          extraHeaders['X-Custom-Gemini-Key'] = customApiKey;
+        }
+        return {
+          ...init,
+          headers: {
+            ...(init.headers ?? {}),
+            ...extraHeaders,
+          },
+        };
+      };
 
       const response = await fetch(url, buildInit(token));
       if (response.status === 401) {
@@ -380,7 +451,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       }
       return response;
     },
-    [getIdToken]
+    [getIdToken, customApiKey]
   );
 
   const saveTakeMetadataToFirestore = useCallback(
@@ -1120,5 +1191,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     updateClipSrtText,
     removeClip,
     clearHistory,
+    customApiKey,
+    hasCustomApiKey: customApiKey.length > 0,
+    saveCustomApiKey,
+    clearCustomApiKey,
   };
 }

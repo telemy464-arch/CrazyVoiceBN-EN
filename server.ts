@@ -341,11 +341,27 @@ const VOICE_MATCHING_CATALOG = [
   'Female: Kore (Firm & Crystal-Clear), Zephyr (Bright & Expressive), Aoede (Warm & Breezy), Leda (Vibrant & Youthful), Sulafat (Warm & Natural), Vindemiatrix (Gentle & Poetic), Erinome (Crisp & Articulate), Laomedeia (Upbeat & Energetic), Achernar (Soft & High-Pitched), Autonoe (Bright & Polished), Callirrhoe (Easy-going & Calm), Despina (Smooth & Silky), Gacrux (Mature & Grounded), Pulcherrima (Forward & Confident)',
 ].join('\n');
 
-function getStandardGenAIClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+function extractCustomApiKey(req?: Request): string | undefined {
+  if (!req) return undefined;
+  const raw = req.headers['x-custom-gemini-key'];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length < 20 || trimmed.length > 256 || !/^[\x21-\x7E]+$/.test(trimmed)) {
+    throw new Error(
+      'Invalid Custom Gemini API key format. Click your profile name in the top bar to paste a valid Gemini API key.'
+    );
+  }
+  return trimmed;
+}
+
+function getStandardGenAIClient(req?: Request): GoogleGenAI {
+  const customKey = extractCustomApiKey(req);
+  const apiKey = customKey || process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Please verify your API key in Settings > Secrets.'
+      'GEMINI_API_KEY is not configured. Click your profile name in the top bar to add your Custom Gemini API key, or verify Settings > Secrets.'
     );
   }
   return new GoogleGenAI({
@@ -358,11 +374,12 @@ function getStandardGenAIClient(): GoogleGenAI {
   });
 }
 
-function getGenAIClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+function getGenAIClient(req?: Request): GoogleGenAI {
+  const customKey = extractCustomApiKey(req);
+  const apiKey = customKey || process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Please verify your API key in Settings > Secrets.'
+      'GEMINI_API_KEY is not configured. Click your profile name in the top bar to add your Custom Gemini API key, or verify Settings > Secrets.'
     );
   }
   return new GoogleGenAI({
@@ -994,7 +1011,10 @@ function buildFallbackEmotionBeats(
   });
 }
 
-function extractErrorDetails(err: unknown): { status: number; message: string; retryable: boolean } {
+function extractErrorDetails(
+  err: unknown,
+  usingCustomKey = false
+): { status: number; message: string; retryable: boolean } {
   const rawMessage =
     err instanceof Error ? err.message : typeof err === 'string' ? err : 'Voice generation failed.';
 
@@ -1022,8 +1042,9 @@ function extractErrorDetails(err: unknown): { status: number; message: string; r
   ) {
     return {
       status: 403,
-      message:
-        'Gemini API authentication or permission check failed. Exact Google voice replication requires a billing-enabled Gemini API key in Settings > Secrets, or use Free Voice Match mode instead.',
+      message: usingCustomKey
+        ? 'Your Custom Gemini API key is invalid or lacks permission for this action. Click your profile name in the top bar to update or clear your custom key.'
+        : 'Gemini API authentication or permission check failed. Exact Google voice replication requires a billing-enabled Gemini API key, or use Free Voice Match mode instead.',
       retryable: false,
     };
   }
@@ -1031,8 +1052,9 @@ function extractErrorDetails(err: unknown): { status: number; message: string; r
   if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
     return {
       status: 429,
-      message:
-        'Rate limit or quota reached for Gemini TTS. Please wait a moment and try again, or check your billing-enabled API key in Settings > Secrets.',
+      message: usingCustomKey
+        ? 'Quota reached on your Custom Gemini API key. Click your profile name in the top bar to paste a new Gemini API key and continue immediately.'
+        : 'Rate limit or quota reached for Gemini TTS. Click your profile name in the top bar to add your own free Gemini API key and continue immediately.',
       retryable: true,
     };
   }
@@ -1118,9 +1140,10 @@ async function startServer() {
   });
 
   // List stored cloned/replicated voices from Gemini Voices API
-  app.get('/api/voices', requireGoogleAuth, async (_req: Request, res: Response) => {
+  app.get('/api/voices', requireGoogleAuth, async (req: Request, res: Response) => {
+    const hasCustomKey = Boolean(req.headers['x-custom-gemini-key']);
     try {
-      const ai = getGenAIClient();
+      const ai = getGenAIClient(req);
       const response = await ai.voices.list({ type: ['replicated'] });
       const voices = (response.voices ?? [])
         .filter((v) => v.type === 'replicated' && (v.id || v.key))
@@ -1134,7 +1157,7 @@ async function startServer() {
         }));
       res.json({ voices });
     } catch (err) {
-      const details = extractErrorDetails(err);
+      const details = extractErrorDetails(err, hasCustomKey);
       console.warn('[Voices List]', details.status, details.message);
       res.json({ voices: [], warning: details.message });
     }
@@ -1167,7 +1190,7 @@ async function startServer() {
 
     if (mode === 'free_design') {
       try {
-        const ai = getStandardGenAIClient();
+        const ai = getStandardGenAIClient(req);
         const analysisResponse = await generateWithRetry(() =>
           ai.models.generateContent({
             model: 'gemini-4-hydrogen',
@@ -1249,7 +1272,7 @@ Return JSON with:
         });
         return;
       } catch (err) {
-        const details = extractErrorDetails(err);
+        const details = extractErrorDetails(err, Boolean(req.headers['x-custom-gemini-key']));
         console.error('[Free Voice Design Clone Error]', details.status, details.message);
         res.status(details.status).json({ error: details.message });
         return;
@@ -1285,7 +1308,7 @@ Return JSON with:
     });
 
     try {
-      const ai = getGenAIClient();
+      const ai = getGenAIClient(req);
       let created;
       let stored = true;
 
@@ -1323,7 +1346,7 @@ Return JSON with:
         },
       });
     } catch (err) {
-      const details = extractErrorDetails(err);
+      const details = extractErrorDetails(err, Boolean(req.headers['x-custom-gemini-key']));
       console.error('[Voice Clone Error]', details.status, details.message);
       res.status(details.status).json({ error: details.message });
     }
@@ -1339,11 +1362,11 @@ Return JSON with:
     }
 
     try {
-      const ai = getGenAIClient();
+      const ai = getGenAIClient(req);
       await ai.voices.delete(id);
       res.json({ deleted: true });
     } catch (err) {
-      const details = extractErrorDetails(err);
+      const details = extractErrorDetails(err, Boolean(req.headers['x-custom-gemini-key']));
       if (details.status === 404) {
         res.json({ deleted: true });
         return;
@@ -1392,7 +1415,7 @@ Return JSON with:
     }
 
     try {
-      const ai = getStandardGenAIClient();
+      const ai = getStandardGenAIClient(req);
       const model = 'gemini-4-hydrogen';
       const analysisPrompt = `You are an expert voiceover and dubbing director (like ElevenLabs Emotional Direction).
 Analyze the following ${language === 'bn' ? 'Bengali (Bangla)' : 'English'} ${
@@ -1455,7 +1478,7 @@ ${preparedInput}`;
 
       res.json({ beats, model });
     } catch (err) {
-      const details = extractErrorDetails(err);
+      const details = extractErrorDetails(err, Boolean(req.headers['x-custom-gemini-key']));
       console.error('[Emotion Analysis Error]', details.status, details.message);
       res.status(details.status).json({ error: details.message });
     }
@@ -1485,7 +1508,7 @@ ${preparedInput}`;
     const voiceMode = body.voiceMode === 'dual' ? 'dual' : 'single';
 
     try {
-      const ai = getStandardGenAIClient();
+      const ai = getStandardGenAIClient(req);
       const model = 'gemini-4-hydrogen';
 
       const prompt = `You are an ElevenLabs v3 Audio Tagging & Voiceover Direction Expert.
@@ -1586,7 +1609,7 @@ ${cleanScript}`;
         model,
       });
     } catch (err) {
-      const details = extractErrorDetails(err);
+      const details = extractErrorDetails(err, Boolean(req.headers['x-custom-gemini-key']));
       console.error('[Tag Script Error]', details.status, details.message);
       res.status(details.status).json({ error: details.message });
     }
@@ -1670,7 +1693,7 @@ ${cleanScript}`;
     );
 
     try {
-      const ai = getGenAIClient();
+      const ai = getGenAIClient(req);
 
       if (voiceMode === 'dual') {
         const turns = useEmotionBeats
@@ -1895,7 +1918,7 @@ ${cleanScript}`;
         model,
       });
     } catch (err) {
-      const details = extractErrorDetails(err);
+      const details = extractErrorDetails(err, Boolean(req.headers['x-custom-gemini-key']));
       console.error('[TTS Error]', details.status, details.message);
       res.status(details.status).json({ error: details.message });
     }

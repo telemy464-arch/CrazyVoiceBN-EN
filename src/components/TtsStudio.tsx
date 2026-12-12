@@ -1,14 +1,19 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeftRight,
   AudioLines,
   Captions,
+  Check,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
   Eraser,
+  ExternalLink,
+  Eye,
+  EyeOff,
   FileText,
+  KeyRound,
   Loader2,
   LogOut,
   Mic,
@@ -102,9 +107,15 @@ export const TtsStudio: React.FC = () => {
     updateClipSrtText,
     removeClip,
     clearHistory,
+    customApiKey,
+    hasCustomApiKey,
+    saveCustomApiKey,
+    clearCustomApiKey,
   } = useGeminiTts();
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const apiPopoverRef = useRef<HTMLDivElement | null>(null);
+  const apiInputRef = useRef<HTMLInputElement | null>(null);
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const [isActiveClipPlaying, setIsActiveClipPlaying] = useState<boolean>(false);
   const [isClonePanelOpen, setIsClonePanelOpen] = useState<boolean>(false);
@@ -112,6 +123,103 @@ export const TtsStudio: React.FC = () => {
   const [seekRequest, setSeekRequest] = useState<{ timeSec: number; nonce: number } | null>(
     null
   );
+  const [isApiPopoverOpen, setIsApiPopoverOpen] = useState<boolean>(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState<string>(customApiKey);
+  const [showApiKeyText, setShowApiKeyText] = useState<boolean>(false);
+  const [apiKeyFeedback, setApiKeyFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setApiKeyDraft(customApiKey);
+  }, [customApiKey]);
+
+  useEffect(() => {
+    if (!isApiPopoverOpen) return;
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        apiPopoverRef.current &&
+        event.target instanceof Node &&
+        !apiPopoverRef.current.contains(event.target)
+      ) {
+        setIsApiPopoverOpen(false);
+        setApiKeyFeedback(null);
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsApiPopoverOpen(false);
+        setApiKeyFeedback(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [isApiPopoverOpen]);
+
+  const handleToggleApiPopover = () => {
+    setIsApiPopoverOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setApiKeyDraft(customApiKey);
+        setApiKeyFeedback(null);
+        window.setTimeout(() => apiInputRef.current?.focus(), 60);
+      }
+      return next;
+    });
+  };
+
+  const handleSaveCustomApiKey = () => {
+    const trimmed = apiKeyDraft.trim();
+    if (!trimmed) {
+      clearCustomApiKey();
+      setApiKeyFeedback({ type: 'ok', text: 'Switched back to default studio API.' });
+      window.setTimeout(() => {
+        setIsApiPopoverOpen(false);
+        setApiKeyFeedback(null);
+      }, 900);
+      return;
+    }
+    if (trimmed.length < 20 || /\s/.test(trimmed)) {
+      setApiKeyFeedback({
+        type: 'err',
+        text: 'Please paste a valid Gemini API key (starts with AIza...).',
+      });
+      return;
+    }
+    saveCustomApiKey(trimmed);
+    setApiKeyFeedback({ type: 'ok', text: 'Custom Gemini API key saved & active!' });
+    window.setTimeout(() => {
+      setIsApiPopoverOpen(false);
+      setApiKeyFeedback(null);
+    }, 900);
+  };
+
+  const handleClearCustomApiKey = () => {
+    clearCustomApiKey();
+    setApiKeyDraft('');
+    setApiKeyFeedback({ type: 'ok', text: 'Custom key removed. Using default API.' });
+  };
+
+  const handlePasteApiKey = async () => {
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== 'function') {
+      apiInputRef.current?.focus();
+      return;
+    }
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (text) {
+        setApiKeyDraft(text);
+        setApiKeyFeedback(null);
+      }
+    } catch {
+      apiInputRef.current?.focus();
+    }
+  };
 
   const scriptStats = useMemo(() => {
     const chars = script.length;
@@ -293,25 +401,185 @@ export const TtsStudio: React.FC = () => {
             </button>
             {user && (
               <div className="flex items-center gap-1.5 pl-1 border-l border-[#222836] shrink-0">
-                <div
-                  className="hidden sm:flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#13161D] border border-[#222836] max-w-[160px]"
-                  title={user.email ?? user.displayName ?? 'Signed in with Google'}
-                >
-                  {user.photoURL ? (
-                    <img
-                      src={user.photoURL}
-                      alt=""
-                      referrerPolicy="no-referrer"
-                      className="w-5 h-5 rounded-full shrink-0 object-cover"
-                    />
-                  ) : (
-                    <span className="w-5 h-5 rounded-full bg-amber-500/20 text-amber-400 text-[10px] font-bold inline-flex items-center justify-center shrink-0">
-                      {(user.displayName || user.email || 'G').slice(0, 1).toUpperCase()}
+                <div ref={apiPopoverRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleToggleApiPopover}
+                    aria-expanded={isApiPopoverOpen}
+                    aria-haspopup="dialog"
+                    className={`min-h-[38px] flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#13161D] hover:bg-[#1A1E28] border transition-colors max-w-[172px] cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                      hasCustomApiKey
+                        ? 'border-emerald-500/45'
+                        : 'border-[#222836] hover:border-[#2B3345]'
+                    }`}
+                    title={
+                      hasCustomApiKey
+                        ? `${user.displayName || user.email} — Custom Gemini API Key Active (Click to edit)`
+                        : `${user.displayName || user.email} — Click to add Custom Gemini API Key`
+                    }
+                  >
+                    <span className="relative shrink-0 inline-flex">
+                      {user.photoURL ? (
+                        <img
+                          src={user.photoURL}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="w-5 h-5 rounded-full shrink-0 object-cover"
+                        />
+                      ) : (
+                        <span className="w-5 h-5 rounded-full bg-amber-500/20 text-amber-400 text-[10px] font-bold inline-flex items-center justify-center shrink-0">
+                          {(user.displayName || user.email || 'G').slice(0, 1).toUpperCase()}
+                        </span>
+                      )}
+                      {hasCustomApiKey && (
+                        <span
+                          className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-[#13161D]"
+                          aria-hidden="true"
+                        />
+                      )}
                     </span>
+                    <span className="hidden sm:inline text-xs text-[#CBD5E1] truncate max-w-[110px]">
+                      {user.displayName || user.email}
+                    </span>
+                    <KeyRound
+                      className={`w-3 h-3 shrink-0 ${
+                        hasCustomApiKey ? 'text-emerald-400' : 'text-[#64748B]'
+                      }`}
+                    />
+                  </button>
+
+                  {isApiPopoverOpen && (
+                    <div
+                      role="dialog"
+                      aria-label="Custom Gemini API Key settings"
+                      className="fixed sm:absolute right-3 sm:right-0 top-14 sm:top-[calc(100%+8px)] w-[min(92vw,340px)] rounded-xl bg-[#13161D] border border-[#2B3345] shadow-2xl p-3.5 z-50 space-y-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <KeyRound className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <span className="text-xs font-semibold text-[#F3F5F8] truncate">
+                            Custom Gemini API Key
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                              hasCustomApiKey
+                                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                : 'bg-[#1A1E28] text-[#94A3B8] border border-[#262C3A]'
+                            }`}
+                          >
+                            {hasCustomApiKey ? 'Active' : 'Default'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsApiPopoverOpen(false);
+                            setApiKeyFeedback(null);
+                          }}
+                          aria-label="Close API key box"
+                          className="p-1 rounded-md text-[#94A3B8] hover:text-[#F3F5F8] hover:bg-[#1A1E28] transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <p className="text-[11px] text-[#94A3B8] leading-relaxed">
+                        Quota limit reached? Create a free Gemini API key and paste it below to
+                        continue generating immediately.{' '}
+                        <a
+                          href="https://aistudio.google.com/apikey"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-amber-400 hover:text-amber-300 font-medium inline-flex items-center gap-0.5 underline underline-offset-2"
+                        >
+                          Get Free Key
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      </p>
+
+                      <div className="relative flex items-center">
+                        <input
+                          ref={apiInputRef}
+                          type={showApiKeyText ? 'text' : 'password'}
+                          value={apiKeyDraft}
+                          onChange={(e) => {
+                            setApiKeyDraft(e.target.value);
+                            if (apiKeyFeedback) setApiKeyFeedback(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleSaveCustomApiKey();
+                            }
+                          }}
+                          placeholder="AIzaSy..."
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="w-full min-h-[38px] pl-3 pr-16 rounded-lg bg-[#0B0D11] border border-[#262C3A] focus:border-amber-500 text-xs text-[#F3F5F8] placeholder:text-[#64748B] focus:outline-none transition-colors"
+                        />
+                        <div className="absolute right-1.5 flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => void handlePasteApiKey()}
+                            title="Paste from clipboard"
+                            aria-label="Paste API key"
+                            className="p-1.5 rounded text-[#94A3B8] hover:text-[#F3F5F8] hover:bg-[#1A1E28] transition-colors"
+                          >
+                            <ClipboardPaste className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowApiKeyText((v) => !v)}
+                            title={showApiKeyText ? 'Hide key' : 'Show key'}
+                            aria-label={showApiKeyText ? 'Hide API key' : 'Show API key'}
+                            className="p-1.5 rounded text-[#94A3B8] hover:text-[#F3F5F8] hover:bg-[#1A1E28] transition-colors"
+                          >
+                            {showApiKeyText ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {apiKeyFeedback && (
+                        <div
+                          className={`text-[11px] flex items-center gap-1.5 ${
+                            apiKeyFeedback.type === 'ok' ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {apiKeyFeedback.type === 'ok' ? (
+                            <Check className="w-3.5 h-3.5 shrink-0" />
+                          ) : (
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                          )}
+                          <span>{apiKeyFeedback.text}</span>
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        {hasCustomApiKey ? (
+                          <button
+                            type="button"
+                            onClick={handleClearCustomApiKey}
+                            className="min-h-[34px] px-2.5 rounded-lg bg-[#1A1E28] hover:bg-[#232938] border border-[#2B3345] text-xs font-medium text-[#CBD5E1] transition-colors"
+                          >
+                            Use Default
+                          </button>
+                        ) : (
+                          <span className="text-[10px] text-[#64748B]">Saved on this device</span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleSaveCustomApiKey}
+                          className="min-h-[34px] px-3.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-[#0B0D11] transition-colors ml-auto"
+                        >
+                          Save Key
+                        </button>
+                      </div>
+                    </div>
                   )}
-                  <span className="text-xs text-[#CBD5E1] truncate max-w-[110px]">
-                    {user.displayName || user.email}
-                  </span>
                 </div>
                 <button
                   type="button"

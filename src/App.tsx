@@ -1,7 +1,9 @@
+import { AppUpdateToast } from './components/AppUpdateToast';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GoogleLoginGate } from './components/GoogleLoginGate';
 import { TtsStudio } from './components/TtsStudio';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { AutoUpdateProvider } from './contexts/AutoUpdateContext';
 
 function StudioGate() {
   const { user, authReady } = useAuth();
@@ -32,9 +34,12 @@ function StudioGate() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <AuthProvider>
-        <StudioGate />
-      </AuthProvider>
+      <AutoUpdateProvider>
+        <AuthProvider>
+          <StudioGate />
+          <AppUpdateToast />
+        </AuthProvider>
+      </AutoUpdateProvider>
     </ErrorBoundary>
   );
 }

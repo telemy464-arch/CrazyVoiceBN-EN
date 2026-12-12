@@ -1,8 +1,52 @@
 export type LanguageId = 'bn' | 'en';
 
-export type TonePresetId = 'viral' | 'tech' | 'storytelling' | 'custom';
+export type TonePresetId = 'viral' | 'tech' | 'storytelling' | 'auto' | 'custom';
 
 export type VoiceMode = 'single' | 'dual';
+
+export type EmotionId =
+  | 'excited'
+  | 'warm'
+  | 'curious'
+  | 'suspense'
+  | 'serious'
+  | 'sad'
+  | 'angry'
+  | 'playful'
+  | 'calm'
+  | 'dramatic';
+
+export type VocalReactionCue = 'none' | 'breath' | 'laugh' | 'gasp';
+
+export type ReactionPosition = 'before' | 'after';
+
+export interface EmotionBeat {
+  id: string;
+  speaker?: string;
+  text: string;
+  emotion: EmotionId;
+  styleNote: string;
+  reaction: VocalReactionCue;
+  reactionPosition: ReactionPosition;
+}
+
+export interface EmotionOption {
+  id: EmotionId;
+  label: string;
+  banglaLabel: string;
+  description: string;
+}
+
+export interface VocalReactionOption {
+  id: VocalReactionCue;
+  label: string;
+  tag: string;
+}
+
+export interface AnalyzeEmotionsResponse {
+  beats: EmotionBeat[];
+  model: string;
+}
 
 export type GeminiVoiceName =
   | 'Puck'
@@ -76,6 +120,16 @@ export interface SrtCue {
   lines: string[];
 }
 
+export interface VoiceParameters {
+  pitch: number; // -10 to +10 (0 = Natural)
+  stability: number; // 0 to 100 (65 = Balanced)
+}
+
+export const DEFAULT_VOICE_PARAMETERS: VoiceParameters = {
+  pitch: 0,
+  stability: 65,
+};
+
 export const DEFAULT_SRT_SETTINGS: SrtSettings = {
   enabled: true,
   wordsPerLine: 10,
@@ -126,6 +180,9 @@ export interface GenerateTtsRequest {
   speaker2Label?: string;
   speaker1Design?: CustomVoiceDesignSpec;
   speaker2Design?: CustomVoiceDesignSpec;
+  pitch?: number;
+  stability?: number;
+  emotionBeats?: EmotionBeat[];
 }
 
 export interface GenerateTtsResponse {
@@ -184,7 +241,85 @@ export const LANGUAGE_OPTIONS: LanguageOption[] = [
   },
 ];
 
+export const EMOTION_OPTIONS: EmotionOption[] = [
+  {
+    id: 'excited',
+    label: 'Excited & High Energy',
+    banglaLabel: 'উত্তেজিত',
+    description: 'Bright, enthusiastic, fast-moving hook delivery',
+  },
+  {
+    id: 'warm',
+    label: 'Warm & Friendly',
+    banglaLabel: 'আন্তরিক',
+    description: 'Welcoming, conversational, heartfelt warmth',
+  },
+  {
+    id: 'curious',
+    label: 'Curious & Questioning',
+    banglaLabel: 'কৌতূহলী',
+    description: 'Upward inflection, intrigued, leaning-in discovery',
+  },
+  {
+    id: 'suspense',
+    label: 'Suspense & Mystery',
+    banglaLabel: 'রহস্যময়',
+    description: 'Lower breathy tension, slower deliberate buildup',
+  },
+  {
+    id: 'serious',
+    label: 'Serious & Authoritative',
+    banglaLabel: 'গভীর ও দৃঢ়',
+    description: 'Firm, credible, decisive broadcast gravity',
+  },
+  {
+    id: 'sad',
+    label: 'Sad & Empathetic',
+    banglaLabel: 'আবেগী / বিষণ্ণ',
+    description: 'Soft, tender, reflective emotional weight',
+  },
+  {
+    id: 'angry',
+    label: 'Intense & Urgent',
+    banglaLabel: 'তীব্র / রাগান্বিত',
+    description: 'Sharp, forceful, high-conviction intensity',
+  },
+  {
+    id: 'playful',
+    label: 'Playful & Witty',
+    banglaLabel: 'রসিক / হাসিখুশি',
+    description: 'Light, smiling delivery with lively timing',
+  },
+  {
+    id: 'calm',
+    label: 'Calm & Reassuring',
+    banglaLabel: 'শান্ত ও স্থির',
+    description: 'Steady, smooth, grounded reassurance',
+  },
+  {
+    id: 'dramatic',
+    label: 'Dramatic Reveal',
+    banglaLabel: 'নাটকীয়',
+    description: 'Theatrical climax, big emotional dynamic lift',
+  },
+];
+
+export const VOCAL_REACTION_OPTIONS: VocalReactionOption[] = [
+  { id: 'none', label: 'No Reaction', tag: '' },
+  { id: 'breath', label: 'Breath Pause', tag: '<breath>' },
+  { id: 'laugh', label: 'Natural Laugh', tag: '<laugh>' },
+  { id: 'gasp', label: 'Surprised Gasp', tag: '<gasp>' },
+];
+
 export const TONE_PRESETS: TonePresetOption[] = [
+  {
+    id: 'auto',
+    label: 'Auto-Detect Emotion (AI)',
+    shortDescription:
+      'Reads your script line-by-line and shifts vocal expression, pacing & reactions automatically',
+    styleInstruction:
+      'Adapt vocal emotion, pacing, pitch contour, and emphasis dynamically to match the emotional meaning of each sentence naturally.',
+  },
   {
     id: 'viral',
     label: 'Viral High-Energetic (High Pitch)',

@@ -165,10 +165,11 @@ function splitIntoSubtitleLineGroups(
 
   const cleanedParagraphs = rawParagraphs
     .map((line) => {
+      const withoutTags = line.replace(/<(?:breath|laugh|gasp|sigh)>/gi, ' ').replace(/\s+/g, ' ').trim();
       if (voiceMode === 'dual' && settings.stripSpeakerLabels) {
-        return line.replace(SPEAKER_PREFIX_REGEX, '').trim();
+        return withoutTags.replace(SPEAKER_PREFIX_REGEX, '').trim();
       }
-      return line;
+      return withoutTags;
     })
     .filter((line) => line.length > 0);
 

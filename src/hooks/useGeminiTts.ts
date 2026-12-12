@@ -8,15 +8,19 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { useAuth } from '../contexts/AuthContext';
+import { useAutoUpdateBusy } from '../contexts/AutoUpdateContext';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   DEFAULT_SRT_SETTINGS,
+  DEFAULT_VOICE_PARAMETERS,
   findVoicePreset,
   isFreeDesignVoiceId,
   LANGUAGE_OPTIONS,
   SAMPLE_SCRIPTS,
   TONE_PRESETS,
+  type AnalyzeEmotionsResponse,
   type ClonedVoice,
+  type EmotionBeat,
   type GenerateTtsResponse,
   type LanguageId,
   type SpeakerVoiceId,
@@ -26,6 +30,7 @@ import {
   type VoiceClip,
   type VoiceCloneMode,
   type VoiceMode,
+  type VoiceParameters,
 } from '../types/tts';
 import {
   base64ToWavAudio,
@@ -74,6 +79,17 @@ export interface UseGeminiTtsReturn {
   deleteClonedVoice: (voiceId: string) => Promise<void>;
   srtSettings: SrtSettings;
   setSrtSettings: React.Dispatch<React.SetStateAction<SrtSettings>>;
+  voiceParams: VoiceParameters;
+  setVoiceParams: React.Dispatch<React.SetStateAction<VoiceParameters>>;
+  resetVoiceParams: () => void;
+  emotionBeats: EmotionBeat[];
+  isAnalyzingEmotions: boolean;
+  emotionAnalysisError: string | null;
+  isEmotionOutdated: boolean;
+  analyzeScriptEmotions: () => Promise<EmotionBeat[] | null>;
+  updateEmotionBeat: (beatId: string, patch: Partial<EmotionBeat>) => void;
+  clearEmotionBeats: () => void;
+  clearEmotionAnalysisError: () => void;
   script: string;
   setScript: (value: string) => void;
   loadSampleScript: (overrideLang?: LanguageId, overrideMode?: VoiceMode) => void;
@@ -95,6 +111,10 @@ export interface UseGeminiTtsReturn {
   updateClipSrtText: (clipId: string, nextRawSrt: string) => void;
   removeClip: (clipId: string) => void;
   clearHistory: () => void;
+}
+
+function makeScriptSignature(script: string, voiceMode: VoiceMode, language: LanguageId): string {
+  return `${language}|${voiceMode}|${script.trim()}`;
 }
 
 function makeScriptExcerpt(raw: string): string {
@@ -138,6 +158,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const [speaker1Voice, setSpeaker1Voice] = useState<SpeakerVoiceId>('bn-nabanita');
   const [speaker2Voice, setSpeaker2Voice] = useState<SpeakerVoiceId>('bn-pradeep');
   const [srtSettings, setSrtSettings] = useState<SrtSettings>(DEFAULT_SRT_SETTINGS);
+  const [voiceParams, setVoiceParams] = useState<VoiceParameters>(
+    DEFAULT_VOICE_PARAMETERS
+  );
   const [script, setScript] = useState<string>(SAMPLE_SCRIPTS.bn.single);
 
   const [clonedVoices, setClonedVoices] = useState<ClonedVoice[]>(() =>
@@ -146,12 +169,19 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const [isCloning, setIsCloning] = useState<boolean>(false);
   const [cloneError, setCloneError] = useState<string | null>(null);
 
+  const [emotionBeats, setEmotionBeats] = useState<EmotionBeat[]>([]);
+  const [analyzedSignature, setAnalyzedSignature] = useState<string | null>(null);
+  const [isAnalyzingEmotions, setIsAnalyzingEmotions] = useState<boolean>(false);
+  const [emotionAnalysisError, setEmotionAnalysisError] = useState<string | null>(null);
+
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<VoiceClip[]>([]);
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [autoPlayNonce, setAutoPlayNonce] = useState<number>(0);
   const [encodingMp3Id, setEncodingMp3Id] = useState<string | null>(null);
+
+  useAutoUpdateBusy('tts-busy', isGenerating || isCloning || isAnalyzingEmotions);
 
   const takeCounterRef = useRef<number>(0);
   const createdUrlsRef = useRef<Set<string>>(new Set());
@@ -179,6 +209,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       setActiveClipId(null);
       setError(null);
       setCloneError(null);
+      setEmotionBeats([]);
+      setAnalyzedSignature(null);
+      setEmotionAnalysisError(null);
       takeCounterRef.current = 0;
     }
   }, [user?.uid]);
@@ -278,6 +311,28 @@ export function useGeminiTts(): UseGeminiTtsReturn {
 
   const clearError = useCallback(() => setError(null), []);
   const clearCloneError = useCallback(() => setCloneError(null), []);
+  const clearEmotionAnalysisError = useCallback(() => setEmotionAnalysisError(null), []);
+  const resetVoiceParams = useCallback(() => {
+    setVoiceParams(DEFAULT_VOICE_PARAMETERS);
+  }, []);
+
+  const currentScriptSignature = makeScriptSignature(script, voiceMode, language);
+  const isEmotionOutdated =
+    emotionBeats.length > 0 &&
+    analyzedSignature !== null &&
+    analyzedSignature !== currentScriptSignature;
+
+  const updateEmotionBeat = useCallback((beatId: string, patch: Partial<EmotionBeat>) => {
+    setEmotionBeats((prev) =>
+      prev.map((beat) => (beat.id === beatId ? { ...beat, ...patch } : beat))
+    );
+  }, []);
+
+  const clearEmotionBeats = useCallback(() => {
+    setEmotionBeats([]);
+    setAnalyzedSignature(null);
+    setEmotionAnalysisError(null);
+  }, []);
 
   const resolveSpeakerDisplayName = useCallback(
     (voiceId: SpeakerVoiceId): string => {
@@ -486,6 +541,73 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     [fetchWithGoogleAuth]
   );
 
+  const analyzeScriptEmotions = useCallback(async (): Promise<EmotionBeat[] | null> => {
+    if (!user) {
+      setEmotionAnalysisError(
+        'Please sign in with your Gmail / Google account before analyzing emotions.'
+      );
+      return null;
+    }
+
+    const trimmed = script.trim();
+    if (!trimmed) {
+      setEmotionAnalysisError('Enter or paste a script before analyzing emotions.');
+      return null;
+    }
+
+    const signature = makeScriptSignature(trimmed, voiceMode, language);
+    setIsAnalyzingEmotions(true);
+    setEmotionAnalysisError(null);
+
+    try {
+      const response = await fetchWithGoogleAuth('/api/emotions/analyze', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          script: trimmed,
+          language,
+          voiceMode,
+          speaker1Label: 'Speaker 1',
+          speaker2Label: 'Speaker 2',
+        }),
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      const payload = contentType.includes('application/json')
+        ? await response.json()
+        : { error: await response.text() };
+
+      if (!response.ok) {
+        const message =
+          typeof payload?.error === 'string' && payload.error.trim().length > 0
+            ? payload.error
+            : `Emotion detection failed with status ${response.status}.`;
+        throw new Error(message);
+      }
+
+      const data = payload as AnalyzeEmotionsResponse;
+      const beats = Array.isArray(data.beats) ? data.beats : [];
+      if (beats.length === 0) {
+        throw new Error('Could not detect any spoken lines in your script.');
+      }
+
+      setEmotionBeats(beats);
+      setAnalyzedSignature(signature);
+      return beats;
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unexpected error while analyzing script emotions.';
+      setEmotionAnalysisError(message);
+      return null;
+    } finally {
+      setIsAnalyzingEmotions(false);
+    }
+  }, [user, script, voiceMode, language, fetchWithGoogleAuth]);
+
   const generateVoice = useCallback(async () => {
     if (!user) {
       setError('Please sign in with your Gmail / Google account to generate voiceovers.');
@@ -505,8 +627,26 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       return;
     }
 
-    setIsGenerating(true);
     setError(null);
+    let beatsForGeneration: EmotionBeat[] | undefined;
+
+    if (tonePreset === 'auto') {
+      const signature = makeScriptSignature(trimmed, voiceMode, language);
+      if (emotionBeats.length === 0 || analyzedSignature !== signature) {
+        const detected = await analyzeScriptEmotions();
+        if (!detected || detected.length === 0) {
+          setError(
+            'Could not auto-detect emotions for this script. Check the Emotion Director notice above and try again.'
+          );
+          return;
+        }
+        beatsForGeneration = detected;
+      } else {
+        beatsForGeneration = emotionBeats;
+      }
+    }
+
+    setIsGenerating(true);
 
     try {
       const cloned1 = clonedVoices.find((v) => v.id === speaker1Voice);
@@ -545,6 +685,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
           speaker2Label: 'Speaker 2',
           speaker1Design,
           speaker2Design,
+          pitch: voiceParams.pitch,
+          stability: voiceParams.stability,
+          emotionBeats: tonePreset === 'auto' ? beatsForGeneration : undefined,
         }),
       });
 
@@ -649,6 +792,10 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     speaker2Voice,
     clonedVoices,
     srtSettings,
+    voiceParams,
+    emotionBeats,
+    analyzedSignature,
+    analyzeScriptEmotions,
     resolveSpeakerDisplayName,
     fetchWithGoogleAuth,
     saveTakeMetadataToFirestore,
@@ -861,6 +1008,17 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     deleteClonedVoice,
     srtSettings,
     setSrtSettings,
+    voiceParams,
+    setVoiceParams,
+    resetVoiceParams,
+    emotionBeats,
+    isAnalyzingEmotions,
+    emotionAnalysisError,
+    isEmotionOutdated,
+    analyzeScriptEmotions,
+    updateEmotionBeat,
+    clearEmotionBeats,
+    clearEmotionAnalysisError,
     script,
     setScript,
     loadSampleScript,

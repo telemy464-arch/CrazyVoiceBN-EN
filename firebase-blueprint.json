@@ -81,7 +81,7 @@
         },
         "tonePreset": {
           "type": "string",
-          "enum": ["viral", "tech", "storytelling", "custom"],
+          "enum": ["viral", "tech", "storytelling", "auto", "custom"],
           "description": "Selected delivery tone preset."
         },
         "voiceMode": {

@@ -13,6 +13,10 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const SERVER_BOOT_ID = `boot-${Date.now()}`;
+if (!process.env.VOICEOVER_BOOT_ID) {
+  process.env.VOICEOVER_BOOT_ID = SERVER_BOOT_ID;
+}
 
 const firebaseConfigRaw = fs.readFileSync(
   path.resolve(__dirname, 'firebase-applet-config.json'),
@@ -157,6 +161,8 @@ const LANGUAGE_GUIDANCE: Record<string, string> = {
 };
 
 const TONE_INSTRUCTIONS: Record<string, string> = {
+  auto:
+    'Read each sentence naturally and dynamically shift vocal emotion, pitch contour, pacing, and emphasis to match the exact meaning and feeling of every moment.',
   viral:
     'Deliver with crystal-clear pronunciation, very high energy, enthusiastic excitement, a slightly high-pitched upbeat tone, crisp fast-moving pacing, and strong vocal emphasis on hook words and key reveals so listeners stay completely hooked and cannot drop off.',
   tech:
@@ -164,6 +170,32 @@ const TONE_INSTRUCTIONS: Record<string, string> = {
   storytelling:
     'Warm, deeply expressive storytelling tone with dramatic pacing, natural emotional rise and fall, vivid intonation, and clear theatrical articulation.',
 };
+
+const EMOTION_GUIDANCE: Record<string, string> = {
+  excited:
+    'Vocal emotion: excited and high-energy. Bright, enthusiastic, fast-moving delivery with strong upward pitch energy on key words.',
+  warm:
+    'Vocal emotion: warm, friendly, and genuine. Conversational smile in the voice with inviting, heartfelt cadence.',
+  curious:
+    'Vocal emotion: curious and intrigued. Leaning-in inquisitive delivery with expressive upward inflection on questions and discoveries.',
+  suspense:
+    'Vocal emotion: suspenseful and mysterious. Slightly lower, hushed tension, deliberate dramatic pacing, and anticipation before reveals.',
+  serious:
+    'Vocal emotion: serious and authoritative. Firm, grounded chest voice, crisp articulation, and decisive broadcast gravity.',
+  sad:
+    'Vocal emotion: empathetic and poignant. Softer, tender volume, unhurried emotional pacing, and heartfelt sincerity.',
+  angry:
+    'Vocal emotion: intense and urgent. Sharp, forceful conviction, crisp consonants, and urgent forward drive.',
+  playful:
+    'Vocal emotion: playful and witty. Light, smiling delivery with nimble pitch inflection and charming timing.',
+  calm:
+    'Vocal emotion: calm and reassuring. Smooth breath control, steady soothing rhythm, and grounded clarity.',
+  dramatic:
+    'Vocal emotion: dramatic reveal. Theatrical emotional lift, bold dynamic contrast, and impactful climax delivery.',
+};
+
+const ALLOWED_EMOTIONS = new Set(Object.keys(EMOTION_GUIDANCE));
+const ALLOWED_REACTIONS = new Set(['none', 'breath', 'laugh', 'gasp']);
 
 interface DialogueTurn {
   speaker: string;
@@ -173,6 +205,34 @@ interface DialogueTurn {
 interface CustomVoiceDesignSpec {
   baseVoiceName?: unknown;
   personaDirection?: unknown;
+}
+
+interface RawEmotionBeat {
+  id?: unknown;
+  speaker?: unknown;
+  text?: unknown;
+  emotion?: unknown;
+  styleNote?: unknown;
+  reaction?: unknown;
+  reactionPosition?: unknown;
+}
+
+interface SanitizedEmotionBeat {
+  id: string;
+  speaker?: string;
+  text: string;
+  emotion: string;
+  styleNote: string;
+  reaction: 'none' | 'breath' | 'laugh' | 'gasp';
+  reactionPosition: 'before' | 'after';
+}
+
+interface AnalyzeEmotionsRequestBody {
+  script?: unknown;
+  language?: unknown;
+  voiceMode?: unknown;
+  speaker1Label?: unknown;
+  speaker2Label?: unknown;
 }
 
 interface TtsRequestBody {
@@ -187,6 +247,9 @@ interface TtsRequestBody {
   speaker2Label?: unknown;
   speaker1Design?: CustomVoiceDesignSpec;
   speaker2Design?: CustomVoiceDesignSpec;
+  pitch?: unknown;
+  stability?: unknown;
+  emotionBeats?: unknown;
 }
 
 interface CloneVoiceRequestBody {
@@ -380,25 +443,266 @@ function parseDualDialogueTurns(
   return turns;
 }
 
+function buildVoiceParameterDirection(pitch: number, stability: number): string {
+  const parts: string[] = [];
+
+  if (pitch !== 0) {
+    const absPitch = Math.abs(pitch);
+    const signed = pitch > 0 ? `+${pitch}` : `${pitch}`;
+    if (pitch <= -7) {
+      parts.push(
+        `Speak in a noticeably deeper, lower chest-voice pitch register (${signed}/10 pitch shift, darker and resonant).`
+      );
+    } else if (pitch <= -4) {
+      parts.push(
+        `Lower the vocal pitch moderately (${signed}/10 pitch shift) into a rich, grounded register.`
+      );
+    } else if (pitch < 0) {
+      parts.push(
+        `Slightly lower the vocal pitch (${signed}/10 pitch shift, ${absPitch} step${absPitch > 1 ? 's' : ''} warmer and deeper).`
+      );
+    } else if (pitch <= 3) {
+      parts.push(
+        `Slightly lift the vocal pitch (${signed}/10 pitch shift, ${absPitch} step${absPitch > 1 ? 's' : ''} brighter and crisper).`
+      );
+    } else if (pitch <= 6) {
+      parts.push(
+        `Raise the vocal pitch moderately (${signed}/10 pitch shift) into an upbeat, bright upper register.`
+      );
+    } else {
+      parts.push(
+        `Speak in a noticeably higher, bright, lively head-voice pitch register (${signed}/10 pitch shift).`
+      );
+    }
+  }
+
+  if (stability >= 85) {
+    parts.push(
+      `Maintain very high vocal stability (${stability}% consistency): keep cadence, volume, and pitch tightly steady, smooth, and predictable with minimal emotional swings.`
+    );
+  } else if (stability >= 72) {
+    parts.push(
+      `Keep steady vocal stability (${stability}% consistency) with controlled pacing and clean, even inflection.`
+    );
+  } else if (stability <= 25) {
+    parts.push(
+      `Deliver with maximum dynamic expressiveness (${stability}% stability): allow bold, theatrical pitch swings, vivid emotional contrast, and lively micro-inflections.`
+    );
+  } else if (stability <= 48) {
+    parts.push(
+      `Use expressive vocal variability (${stability}% stability): allow natural emotional rises, varied emphasis, and dynamic pitch movement.`
+    );
+  }
+
+  return parts.join(' ');
+}
+
 function composeStyleInstruction(
   language: string,
   tonePreset: string,
   customTone: string,
-  personaDirection?: string
+  personaDirection?: string,
+  pitch = 0,
+  stability = 65
 ): string {
   const languageGuide = LANGUAGE_GUIDANCE[language] ?? LANGUAGE_GUIDANCE.bn;
   const prefix = personaDirection ? `${personaDirection} ` : '';
+  const paramGuide = buildVoiceParameterDirection(pitch, stability);
+  const suffix = paramGuide ? ` ${paramGuide}` : '';
 
   if (tonePreset === 'custom') {
     const cleanCustom = customTone.trim();
     if (cleanCustom.length > 0) {
-      return `${prefix}${languageGuide} Vocal direction: ${cleanCustom}`;
+      return `${prefix}${languageGuide} Vocal direction: ${cleanCustom}${suffix}`;
     }
-    return `${prefix}${languageGuide} ${TONE_INSTRUCTIONS.viral}`;
+    return `${prefix}${languageGuide} ${TONE_INSTRUCTIONS.viral}${suffix}`;
   }
 
   const presetGuide = TONE_INSTRUCTIONS[tonePreset] ?? TONE_INSTRUCTIONS.viral;
-  return `${prefix}${languageGuide} ${presetGuide}`;
+  return `${prefix}${languageGuide} ${presetGuide}${suffix}`;
+}
+
+function composeBeatStyleInstruction(
+  language: string,
+  emotion: string,
+  styleNote: string,
+  personaDirection?: string,
+  pitch = 0,
+  stability = 65
+): string {
+  const languageGuide = LANGUAGE_GUIDANCE[language] ?? LANGUAGE_GUIDANCE.bn;
+  const emotionGuide = EMOTION_GUIDANCE[emotion] ?? EMOTION_GUIDANCE.warm;
+  const prefix = personaDirection ? `${personaDirection} ` : '';
+  const cleanNote = styleNote.trim();
+  const noteClause = cleanNote ? ` Specific cue: ${cleanNote}.` : '';
+  const paramGuide = buildVoiceParameterDirection(pitch, stability);
+  const suffix = paramGuide ? ` ${paramGuide}` : '';
+  return `${prefix}${languageGuide} ${emotionGuide}${noteClause}${suffix}`;
+}
+
+function formatBeatTextWithReaction(
+  text: string,
+  reaction: 'none' | 'breath' | 'laugh' | 'gasp',
+  reactionPosition: 'before' | 'after'
+): string {
+  const cleanText = text.trim();
+  if (!cleanText || reaction === 'none') {
+    return cleanText;
+  }
+  const tagMap: Record<'breath' | 'laugh' | 'gasp', string> = {
+    breath: '<breath>',
+    laugh: '<laugh>',
+    gasp: '<gasp>',
+  };
+  const tag = tagMap[reaction];
+  if (cleanText.toLowerCase().includes(tag)) {
+    return cleanText;
+  }
+  return reactionPosition === 'after' ? `${cleanText} ${tag}` : `${tag} ${cleanText}`;
+}
+
+function stripSpeakerPrefixAndTags(text: string, label1: string, label2: string): string {
+  const prefixRegex = new RegExp(
+    `^(?:${escapeRegExp(label1)}|${escapeRegExp(label2)}|speaker\\s*[12]|s[12]|host|guest|co-host|বক্তা\\s*[১২12])\\s*[:\\-–]\\s*`,
+    'i'
+  );
+  return text
+    .replace(/<(?:breath|laugh|gasp|sigh)>/gi, ' ')
+    .replace(prefixRegex, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeSpeakerName(
+  rawSpeaker: unknown,
+  label1: string,
+  safeLabel2: string,
+  fallbackIndex: number
+): string {
+  if (typeof rawSpeaker === 'string') {
+    const trimmed = rawSpeaker.trim();
+    const lower = trimmed.toLowerCase();
+    if (
+      trimmed === label1 ||
+      lower === 'speaker 1' ||
+      lower === 's1' ||
+      lower === 'host' ||
+      lower === 'বক্তা ১' ||
+      lower === 'বক্তা 1'
+    ) {
+      return label1;
+    }
+    if (
+      trimmed === safeLabel2 ||
+      lower === 'speaker 2' ||
+      lower === 's2' ||
+      lower === 'guest' ||
+      lower === 'co-host' ||
+      lower === 'বক্তা ২' ||
+      lower === 'বক্তা 2'
+    ) {
+      return safeLabel2;
+    }
+  }
+  return fallbackIndex % 2 === 0 ? label1 : safeLabel2;
+}
+
+function sanitizeEmotionBeats(
+  rawBeats: unknown,
+  voiceMode: 'single' | 'dual',
+  label1: string,
+  safeLabel2: string
+): SanitizedEmotionBeat[] {
+  if (!Array.isArray(rawBeats)) {
+    return [];
+  }
+
+  const sanitized: SanitizedEmotionBeat[] = [];
+  for (let i = 0; i < rawBeats.length && sanitized.length < 30; i++) {
+    const item = rawBeats[i] as RawEmotionBeat | null | undefined;
+    if (!item || typeof item !== 'object') continue;
+
+    const rawText = typeof item.text === 'string' ? item.text.trim() : '';
+    const cleanText = stripSpeakerPrefixAndTags(rawText, label1, safeLabel2);
+    if (!cleanText) continue;
+
+    const rawEmotion =
+      typeof item.emotion === 'string' ? item.emotion.trim().toLowerCase() : 'warm';
+    const emotion = ALLOWED_EMOTIONS.has(rawEmotion) ? rawEmotion : 'warm';
+
+    const rawReaction =
+      typeof item.reaction === 'string' ? item.reaction.trim().toLowerCase() : 'none';
+    const reaction = ALLOWED_REACTIONS.has(rawReaction)
+      ? (rawReaction as 'none' | 'breath' | 'laugh' | 'gasp')
+      : 'none';
+
+    const reactionPosition = item.reactionPosition === 'after' ? 'after' : 'before';
+    const styleNote =
+      typeof item.styleNote === 'string' ? item.styleNote.trim().slice(0, 220) : '';
+
+    const id =
+      typeof item.id === 'string' && item.id.trim().length > 0
+        ? item.id.trim().slice(0, 64)
+        : `beat_${sanitized.length + 1}`;
+
+    sanitized.push({
+      id,
+      speaker:
+        voiceMode === 'dual'
+          ? normalizeSpeakerName(item.speaker, label1, safeLabel2, sanitized.length)
+          : undefined,
+      text: cleanText,
+      emotion,
+      styleNote,
+      reaction,
+      reactionPosition,
+    });
+  }
+
+  return sanitized;
+}
+
+function buildFallbackEmotionBeats(
+  script: string,
+  voiceMode: 'single' | 'dual',
+  label1: string,
+  safeLabel2: string
+): SanitizedEmotionBeat[] {
+  if (voiceMode === 'dual') {
+    const turns = parseDualDialogueTurns(script, label1, safeLabel2);
+    return turns.slice(0, 30).map((turn, idx) => ({
+      id: `beat_${idx + 1}`,
+      speaker: turn.speaker,
+      text: turn.text,
+      emotion: turn.text.includes('?') || turn.text.includes('?!') ? 'curious' : 'warm',
+      styleNote: 'Natural conversational dialogue pacing',
+      reaction: 'none',
+      reactionPosition: 'before',
+    }));
+  }
+
+  const segments = script
+    .split(/(?<=[।!?])\s+|\r?\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .slice(0, 30);
+
+  return segments.map((segment, idx) => {
+    const isExclamation = segment.includes('!');
+    const isQuestion = segment.includes('?');
+    return {
+      id: `beat_${idx + 1}`,
+      text: segment,
+      emotion: isExclamation ? 'excited' : isQuestion ? 'curious' : 'warm',
+      styleNote: isExclamation
+        ? 'Punchy emphatic delivery'
+        : isQuestion
+          ? 'Inquisitive upward inflection'
+          : 'Warm engaging flow',
+      reaction: 'none',
+      reactionPosition: 'before',
+    };
+  });
 }
 
 function extractErrorDetails(err: unknown): { status: number; message: string; retryable: boolean } {
@@ -498,6 +802,30 @@ async function startServer() {
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
+  });
+
+  app.get('/version.json', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
+    if (IS_PRODUCTION) {
+      const versionFile = path.resolve(__dirname, 'dist', 'version.json');
+      if (fs.existsSync(versionFile)) {
+        try {
+          const content = fs.readFileSync(versionFile, 'utf8');
+          res.type('application/json').send(content);
+          return;
+        } catch {
+          // Fallback to SERVER_BOOT_ID below
+        }
+      }
+    }
+
+    res.json({
+      buildId: process.env.VOICEOVER_BOOT_ID || SERVER_BOOT_ID,
+      builtAt: new Date().toISOString(),
+    });
   });
 
   // List stored cloned/replicated voices from Gemini Voices API
@@ -736,6 +1064,114 @@ Return JSON with:
     }
   });
 
+  app.post('/api/emotions/analyze', requireGoogleAuth, async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as AnalyzeEmotionsRequestBody;
+    const script = typeof body.script === 'string' ? body.script.trim() : '';
+    if (!script) {
+      res.status(400).json({ error: 'Please enter a script before analyzing emotions.' });
+      return;
+    }
+    if (script.length > 6000) {
+      res.status(400).json({
+        error: 'Script exceeds the 6,000-character limit for emotion analysis.',
+      });
+      return;
+    }
+
+    const language = body.language === 'en' ? 'en' : 'bn';
+    const voiceMode = body.voiceMode === 'dual' ? 'dual' : 'single';
+    const label1 =
+      typeof body.speaker1Label === 'string' && body.speaker1Label.trim().length > 0
+        ? body.speaker1Label.trim().slice(0, 32)
+        : 'Speaker 1';
+    const label2 =
+      typeof body.speaker2Label === 'string' && body.speaker2Label.trim().length > 0
+        ? body.speaker2Label.trim().slice(0, 32)
+        : 'Speaker 2';
+    const safeLabel2 = label2.toLowerCase() === label1.toLowerCase() ? `${label2} 2` : label2;
+
+    const preparedInput =
+      voiceMode === 'dual'
+        ? parseDualDialogueTurns(script, label1, safeLabel2)
+            .map((t) => `${t.speaker}: ${t.text}`)
+            .join('\n')
+        : script;
+
+    if (!preparedInput.trim()) {
+      res.status(400).json({ error: 'Could not find spoken lines in your script.' });
+      return;
+    }
+
+    try {
+      const ai = getStandardGenAIClient();
+      const model = 'gemini-4-hydrogen';
+      const analysisPrompt = `You are an expert voiceover and dubbing director (like ElevenLabs Emotional Direction).
+Analyze the following ${language === 'bn' ? 'Bengali (Bangla)' : 'English'} ${
+        voiceMode === 'dual' ? 'dual-speaker dialogue' : 'single-speaker voiceover'
+      } script and break it into natural emotional beats (1 sentence or short emotional phrase per beat, maximum 24 beats total).
+
+CRITICAL RULES:
+1. Preserve the EXACT original spoken wording in every beat's "text" field in the original script language (${
+        language === 'bn' ? 'Bangla Unicode and any English loanwords' : 'English'
+      }). NEVER translate, rewrite, summarize, or omit words.
+2. Put ONLY clean spoken words in "text" — do NOT include speaker prefixes ("Speaker 1:") or reaction tags ("<laugh>", "<gasp>", "<breath>") inside "text".
+3. ${
+        voiceMode === 'dual'
+          ? `Set "speaker" on every beat strictly to either "${label1}" or "${safeLabel2}" matching each dialogue turn.`
+          : 'Omit or leave "speaker" empty for single-speaker mode.'
+      }
+4. Choose "emotion" strictly from: excited, warm, curious, suspense, serious, sad, angry, playful, calm, dramatic. Vary emotions naturally as the script shifts between hooks, questions, tension, facts, humor, or heartfelt lines.
+5. Write a concise English "styleNote" (5 to 14 words) giving specific vocal pacing/emphasis guidance for that beat.
+6. Choose "reaction" strictly from: none, breath, laugh, gasp. Keep "none" for most beats; use "laugh" only when genuinely funny/lighthearted, "gasp" only for genuine shock or big surprise twists, and "breath" for dramatic pauses or heavy emotion. Set "reactionPosition" to "before" or "after".
+
+SCRIPT:
+${preparedInput}`;
+
+      const response = await generateWithRetry(() =>
+        ai.models.generateContent({
+          model,
+          contents: analysisPrompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  speaker: { type: Type.STRING },
+                  text: { type: Type.STRING },
+                  emotion: { type: Type.STRING },
+                  styleNote: { type: Type.STRING },
+                  reaction: { type: Type.STRING },
+                  reactionPosition: { type: Type.STRING },
+                },
+                required: ['text', 'emotion', 'styleNote', 'reaction', 'reactionPosition'],
+              },
+            },
+          },
+        })
+      );
+
+      let parsedRaw: unknown = [];
+      try {
+        parsedRaw = JSON.parse((response.text ?? '[]').trim());
+      } catch {
+        parsedRaw = [];
+      }
+
+      let beats = sanitizeEmotionBeats(parsedRaw, voiceMode, label1, safeLabel2);
+      if (beats.length === 0) {
+        beats = buildFallbackEmotionBeats(script, voiceMode, label1, safeLabel2);
+      }
+
+      res.json({ beats, model });
+    } catch (err) {
+      const details = extractErrorDetails(err);
+      console.error('[Emotion Analysis Error]', details.status, details.message);
+      res.status(details.status).json({ error: details.message });
+    }
+  });
+
   app.post('/api/tts', requireGoogleAuth, async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as TtsRequestBody;
 
@@ -754,12 +1190,19 @@ Return JSON with:
     const language = body.language === 'en' ? 'en' : 'bn';
     const tonePreset =
       typeof body.tonePreset === 'string' &&
-      ['viral', 'tech', 'storytelling', 'custom'].includes(body.tonePreset)
+      ['viral', 'tech', 'storytelling', 'auto', 'custom'].includes(body.tonePreset)
         ? body.tonePreset
         : 'viral';
     const customTone =
       typeof body.customTone === 'string' ? body.customTone.slice(0, 500) : '';
     const voiceMode = body.voiceMode === 'dual' ? 'dual' : 'single';
+    const rawPitch = typeof body.pitch === 'number' && Number.isFinite(body.pitch) ? body.pitch : 0;
+    const pitch = Math.max(-10, Math.min(10, Math.round(rawPitch)));
+    const rawStability =
+      typeof body.stability === 'number' && Number.isFinite(body.stability)
+        ? body.stability
+        : 65;
+    const stability = Math.max(0, Math.min(100, Math.round(rawStability)));
 
     const speaker1Resolved = resolveVoiceSelection(
       body.speaker1Voice,
@@ -782,24 +1225,47 @@ Return JSON with:
         : 'Speaker 2';
 
     const safeLabel2 = label2.toLowerCase() === label1.toLowerCase() ? `${label2} 2` : label2;
+    const emotionBeats =
+      tonePreset === 'auto'
+        ? sanitizeEmotionBeats(body.emotionBeats, voiceMode, label1, safeLabel2)
+        : [];
+    const useEmotionBeats = tonePreset === 'auto' && emotionBeats.length > 0;
+
     const styleInstruction1 = composeStyleInstruction(
       language,
       tonePreset,
       customTone,
-      speaker1Resolved.personaDirection
+      speaker1Resolved.personaDirection,
+      pitch,
+      stability
     );
     const styleInstruction2 = composeStyleInstruction(
       language,
       tonePreset,
       customTone,
-      speaker2Resolved.personaDirection
+      speaker2Resolved.personaDirection,
+      pitch,
+      stability
     );
 
     try {
       const ai = getGenAIClient();
 
       if (voiceMode === 'dual') {
-        const turns = parseDualDialogueTurns(script, label1, safeLabel2);
+        const turns = useEmotionBeats
+          ? emotionBeats.map((beat, idx) => ({
+              speaker: beat.speaker ?? (idx % 2 === 0 ? label1 : safeLabel2),
+              text: formatBeatTextWithReaction(beat.text, beat.reaction, beat.reactionPosition),
+              emotion: beat.emotion,
+              styleNote: beat.styleNote,
+            }))
+          : parseDualDialogueTurns(script, label1, safeLabel2).map((turn) => ({
+              speaker: turn.speaker,
+              text: turn.text,
+              emotion: '',
+              styleNote: '',
+            }));
+
         if (turns.length === 0) {
           res.status(400).json({
             error: 'Could not detect any spoken lines in your dual dialogue script. Add dialogue text after Speaker 1: and Speaker 2:.',
@@ -808,13 +1274,32 @@ Return JSON with:
         }
 
         const model = 'gemini-3.8-flash-tts';
-        const parts = turns.map((turn) => ({
-          text: `${turn.speaker}: ${turn.text}`,
-          speechMetadata: {
-            speaker: turn.speaker,
-            style: turn.speaker === safeLabel2 ? styleInstruction2 : styleInstruction1,
-          },
-        }));
+        const parts = turns.map((turn) => {
+          const isSecondSpeaker = turn.speaker === safeLabel2;
+          const persona = isSecondSpeaker
+            ? speaker2Resolved.personaDirection
+            : speaker1Resolved.personaDirection;
+          const style = useEmotionBeats
+            ? composeBeatStyleInstruction(
+                language,
+                turn.emotion,
+                turn.styleNote,
+                persona,
+                pitch,
+                stability
+              )
+            : isSecondSpeaker
+              ? styleInstruction2
+              : styleInstruction1;
+
+          return {
+            text: `${turn.speaker}: ${turn.text}`,
+            speechMetadata: {
+              speaker: turn.speaker,
+              style,
+            },
+          };
+        });
 
         const response = await generateWithRetry(() =>
           ai.models.generateContent({
@@ -867,11 +1352,38 @@ Return JSON with:
         return;
       }
 
-      // Cloned & Voice Design voices use flagship gemini-3.8-flash-tts; prebuilt single voice uses fast gemini-3.8-flash-lite-tts
+      // Cloned, Voice Design, Auto-Emotion beats & fine-tuned parameter voices use flagship gemini-3.8-flash-tts
+      const hasCustomVoiceTuning = pitch !== 0 || Math.abs(stability - 65) >= 15;
       const model =
-        speaker1Resolved.useDesignModel || isClonedVoiceId(speaker1Resolved.apiVoiceId)
+        tonePreset === 'auto' ||
+        hasCustomVoiceTuning ||
+        speaker1Resolved.useDesignModel ||
+        isClonedVoiceId(speaker1Resolved.apiVoiceId)
           ? 'gemini-3.8-flash-tts'
           : 'gemini-3.8-flash-lite-tts';
+
+      const singleParts = useEmotionBeats
+        ? emotionBeats.map((beat) => ({
+            text: formatBeatTextWithReaction(beat.text, beat.reaction, beat.reactionPosition),
+            speechMetadata: {
+              style: composeBeatStyleInstruction(
+                language,
+                beat.emotion,
+                beat.styleNote,
+                speaker1Resolved.personaDirection,
+                pitch,
+                stability
+              ),
+            },
+          }))
+        : [
+            {
+              text: script,
+              speechMetadata: {
+                style: styleInstruction1,
+              },
+            },
+          ];
 
       const response = await generateWithRetry(() =>
         ai.models.generateContent({
@@ -879,14 +1391,7 @@ Return JSON with:
           contents: [
             {
               role: 'user',
-              parts: [
-                {
-                  text: script,
-                  speechMetadata: {
-                    style: styleInstruction1,
-                  },
-                },
-              ],
+              parts: singleParts,
             },
           ],
           config: {
@@ -987,13 +1492,24 @@ export class ErrorOverlay {
     app.use(
       express.static(distPath, {
         setHeaders(res, filePath) {
-          if (filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
-            res.setHeader('Cache-Control', 'no-cache');
+          if (
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js') ||
+            filePath.endsWith('manifest.webmanifest') ||
+            filePath.endsWith('version.json') ||
+            filePath.endsWith('index.html')
+          ) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
           }
         },
       })
     );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

@@ -164,19 +164,33 @@ export const PWAInstallButton: React.FC = () => {
 
               {isIOS ? (
                 <div className="rounded-xl bg-[#0D1016] border border-[#222836] p-3.5 text-xs text-[#CBD5E1] space-y-1.5 leading-relaxed">
-                  <p className="font-semibold text-[#F3F5F8]">iPhone / iPad Install</p>
+                  <p className="font-semibold text-[#F3F5F8]">
+                    iPhone / iPad Install (Auto-Updates Over Wi-Fi/Data)
+                  </p>
                   <p>1. Open the Shared App URL in Safari.</p>
                   <p>2. Tap Share and choose &ldquo;Add to Home Screen&rdquo;.</p>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    All new features update automatically as soon as your device is online.
+                  </p>
                 </div>
               ) : (
-                <div className="rounded-xl bg-[#0D1016] border border-[#222836] p-3.5 text-xs text-[#CBD5E1] space-y-1.5 leading-relaxed">
+                <div className="rounded-xl bg-[#0D1016] border border-[#222836] p-3.5 text-xs text-[#CBD5E1] space-y-2 leading-relaxed">
                   <p className="font-semibold text-[#F3F5F8]">
-                    Instant Android App (Without External Tools)
+                    Instant Install on Android, Mac &amp; Desktop (Auto-Updates)
                   </p>
                   <p>
-                    Open the Shared App URL in Android Chrome, tap the menu (⋮), and tap{' '}
-                    <span className="text-amber-300 font-medium">Install app</span> to install it
-                    immediately on your phone.
+                    <span className="text-[#F3F5F8] font-medium">Android Chrome:</span> Tap{' '}
+                    <span className="text-amber-300 font-medium">⋮ → Install app</span>.
+                  </p>
+                  <p>
+                    <span className="text-[#F3F5F8] font-medium">Mac (Safari / Chrome):</span> In
+                    Safari choose{' '}
+                    <span className="text-amber-300 font-medium">File → Add to Dock</span>, or
+                    click the install icon in Chrome/Edge address bar.
+                  </p>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Once installed (even via APK), every new update downloads and applies
+                    automatically whenever your device connects to the internet.
                   </p>
                 </div>
               )}

@@ -10,6 +10,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import { useAutoUpdateBusy } from '../contexts/AutoUpdateContext';
 import type { CloneVoiceInput } from '../hooks/useGeminiTts';
 import {
   isFreeDesignVoiceId,
@@ -78,6 +79,8 @@ export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedMicId, setSelectedMicId] = useState<string>('');
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
+
+  useAutoUpdateBusy('mic-recording', recordingSlot !== null || processingSlot !== null);
 
   const sampleInputRef = useRef<HTMLInputElement | null>(null);
   const consentInputRef = useRef<HTMLInputElement | null>(null);

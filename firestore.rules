@@ -99,7 +99,7 @@ service cloud.firestore {
         && data.language is string
         && (data.language == 'bn' || data.language == 'en')
         && data.tonePreset is string
-        && (data.tonePreset == 'viral' || data.tonePreset == 'tech' || data.tonePreset == 'storytelling' || data.tonePreset == 'custom')
+        && (data.tonePreset == 'viral' || data.tonePreset == 'tech' || data.tonePreset == 'storytelling' || data.tonePreset == 'auto' || data.tonePreset == 'custom')
         && data.voiceMode is string
         && (data.voiceMode == 'single' || data.voiceMode == 'dual')
         && data.speakersSummary is string

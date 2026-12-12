@@ -1,0 +1,144 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Google user profile record for Voiceover Studio access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the signed-in Google user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Gmail / Google account email address.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google account.",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Profile avatar URL from Google account.",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Most recent Google Sign-In server timestamp."
+        }
+      },
+      "required": ["uid", "email", "displayName", "photoURL", "createdAt", "updatedAt", "lastLoginAt"]
+    },
+    "SavedTake": {
+      "title": "SavedTake",
+      "description": "Lightweight script and subtitle metadata saved per authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Take document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "script": {
+          "type": "string",
+          "description": "Voiceover script text.",
+          "minLength": 1,
+          "maxLength": 6000
+        },
+        "language": {
+          "type": "string",
+          "enum": ["bn", "en"],
+          "description": "Selected language profile."
+        },
+        "tonePreset": {
+          "type": "string",
+          "enum": ["viral", "tech", "storytelling", "custom"],
+          "description": "Selected delivery tone preset."
+        },
+        "voiceMode": {
+          "type": "string",
+          "enum": ["single", "dual"],
+          "description": "Single voice or dual dialogue mode."
+        },
+        "speakersSummary": {
+          "type": "string",
+          "description": "Readable summary of selected speakers.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "srtText": {
+          "type": "string",
+          "description": "Generated SRT caption text.",
+          "minLength": 0,
+          "maxLength": 24000
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Duration in seconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "ownerUid",
+        "script",
+        "language",
+        "tonePreset",
+        "voiceMode",
+        "speakersSummary",
+        "srtText",
+        "durationSec",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private Google user profile record, strictly accessible only by the signed-in owner."
+    },
+    "/users/{userId}/takes/{takeId}": {
+      "schema": { "$ref": "#/entities/SavedTake" },
+      "description": "Saved voiceover scripts and SRT captions owned by a specific signed-in user."
+    }
+  }
+}

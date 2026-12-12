@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  deleteDoc,
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import { useAuth } from '../contexts/AuthContext';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import {
   DEFAULT_SRT_SETTINGS,
   findVoicePreset,
   LANGUAGE_OPTIONS,
@@ -117,6 +127,7 @@ function persistClonedVoices(voices: ClonedVoice[]): void {
 }
 
 export function useGeminiTts(): UseGeminiTtsReturn {
+  const { user, getIdToken } = useAuth();
   const [language, setLanguageState] = useState<LanguageId>('bn');
   const [tonePreset, setTonePreset] = useState<TonePresetId>('viral');
   const [customTone, setCustomTone] = useState<string>('');
@@ -141,6 +152,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
 
   const takeCounterRef = useRef<number>(0);
   const createdUrlsRef = useRef<Set<string>>(new Set());
+  const prevUidRef = useRef<string | null>(user?.uid ?? null);
 
   useEffect(() => {
     const urls = createdUrlsRef.current;
@@ -151,10 +163,41 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   }, []);
 
   useEffect(() => {
+    const nextUid = user?.uid ?? null;
+    if (prevUidRef.current !== nextUid) {
+      prevUidRef.current = nextUid;
+      setHistory((prev) => {
+        prev.forEach((clip) => {
+          URL.revokeObjectURL(clip.wavUrl);
+          createdUrlsRef.current.delete(clip.wavUrl);
+        });
+        return [];
+      });
+      setActiveClipId(null);
+      setError(null);
+      setCloneError(null);
+      takeCounterRef.current = 0;
+    }
+  }, [user?.uid]);
+
+  useEffect(() => {
+    if (!user?.uid) {
+      return;
+    }
+
     let cancelled = false;
-    fetch('/api/voices')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
+    void (async () => {
+      try {
+        const token = await getIdToken();
+        if (!token || cancelled) return;
+
+        const res = await fetch('/api/voices', {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
         if (cancelled || !data || !Array.isArray(data.voices)) return;
         const remoteVoices = data.voices as ClonedVoice[];
         if (remoteVoices.length === 0) return;
@@ -171,15 +214,15 @@ export function useGeminiTts(): UseGeminiTtsReturn {
           persistClonedVoices(merged);
           return merged;
         });
-      })
-      .catch(() => {
+      } catch {
         // Non-blocking sync
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [user?.uid, getIdToken]);
 
   const isUntouchedSample = useCallback((text: string): boolean => {
     const trimmed = text.trim();
@@ -242,13 +285,133 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     [clonedVoices]
   );
 
+  const fetchWithGoogleAuth = useCallback(
+    async (url: string, init: RequestInit): Promise<Response> => {
+      const token = await getIdToken();
+      if (!token) {
+        throw new Error(
+          'Please sign in with your Gmail / Google account before generating or cloning voices.'
+        );
+      }
+
+      const buildInit = (authToken: string): RequestInit => ({
+        ...init,
+        headers: {
+          ...(init.headers ?? {}),
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+
+      const response = await fetch(url, buildInit(token));
+      if (response.status === 401) {
+        const refreshed = await getIdToken(true);
+        if (refreshed && refreshed !== token) {
+          return fetch(url, buildInit(refreshed));
+        }
+      }
+      return response;
+    },
+    [getIdToken]
+  );
+
+  const saveTakeMetadataToFirestore = useCallback(
+    async (clip: VoiceClip) => {
+      if (!user || !user.email || !user.emailVerified) {
+        return;
+      }
+
+      const userPath = `users/${user.uid}`;
+      const userRef = doc(db, 'users', user.uid);
+      const takePath = `users/${user.uid}/takes/${clip.id}`;
+      const takeRef = doc(db, 'users', user.uid, 'takes', clip.id);
+
+      try {
+        const userSnap = await getDoc(userRef);
+        if (!userSnap.exists()) {
+          await setDoc(userRef, {
+            uid: user.uid,
+            email: user.email.slice(0, 254),
+            displayName: (user.displayName ?? '').slice(0, 120),
+            photoURL: (user.photoURL ?? '').slice(0, 500),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+            lastLoginAt: serverTimestamp(),
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, userPath);
+      }
+
+      try {
+        await setDoc(takeRef, {
+          id: clip.id,
+          ownerUid: user.uid,
+          script: clip.script.slice(0, 6000),
+          language: clip.language,
+          tonePreset: clip.tonePreset,
+          voiceMode: clip.voiceMode,
+          speakersSummary: clip.speakersSummary.slice(0, 160),
+          srtText: clip.srtText.slice(0, 24000),
+          durationSec: Math.max(
+            0,
+            Math.min(3600, Math.round(clip.durationSec * 100) / 100)
+          ),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, takePath);
+      }
+    },
+    [user]
+  );
+
+  const syncTakeSrtToFirestore = useCallback(
+    async (clipId: string, nextSrtText: string) => {
+      if (!user || !user.email || !user.emailVerified) {
+        return;
+      }
+
+      const takePath = `users/${user.uid}/takes/${clipId}`;
+      const takeRef = doc(db, 'users', user.uid, 'takes', clipId);
+      try {
+        const snap = await getDoc(takeRef);
+        if (!snap.exists()) return;
+        await updateDoc(takeRef, {
+          srtText: nextSrtText.slice(0, 24000),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, takePath);
+      }
+    },
+    [user]
+  );
+
+  const deleteTakeFromFirestore = useCallback(
+    async (clipId: string) => {
+      if (!user || !user.email || !user.emailVerified) {
+        return;
+      }
+
+      const takePath = `users/${user.uid}/takes/${clipId}`;
+      const takeRef = doc(db, 'users', user.uid, 'takes', clipId);
+      try {
+        await deleteDoc(takeRef);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, takePath);
+      }
+    },
+    [user]
+  );
+
   const createClonedVoice = useCallback(
     async (input: CloneVoiceInput): Promise<ClonedVoice | null> => {
       setIsCloning(true);
       setCloneError(null);
 
       try {
-        const response = await fetch('/api/voices/clone', {
+        const response = await fetchWithGoogleAuth('/api/voices/clone', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -293,29 +456,37 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         setIsCloning(false);
       }
     },
-    []
+    [fetchWithGoogleAuth]
   );
 
-  const deleteClonedVoice = useCallback(async (voiceId: string) => {
-    setClonedVoices((prev) => {
-      const next = prev.filter((v) => v.id !== voiceId);
-      persistClonedVoices(next);
-      return next;
-    });
-
-    setSpeaker1Voice((curr) => (curr === voiceId ? 'bn-nabanita' : curr));
-    setSpeaker2Voice((curr) => (curr === voiceId ? 'bn-pradeep' : curr));
-
-    try {
-      await fetch(`/api/voices/${encodeURIComponent(voiceId)}`, {
-        method: 'DELETE',
+  const deleteClonedVoice = useCallback(
+    async (voiceId: string) => {
+      setClonedVoices((prev) => {
+        const next = prev.filter((v) => v.id !== voiceId);
+        persistClonedVoices(next);
+        return next;
       });
-    } catch {
-      // Local removal already succeeded
-    }
-  }, []);
+
+      setSpeaker1Voice((curr) => (curr === voiceId ? 'bn-nabanita' : curr));
+      setSpeaker2Voice((curr) => (curr === voiceId ? 'bn-pradeep' : curr));
+
+      try {
+        await fetchWithGoogleAuth(`/api/voices/${encodeURIComponent(voiceId)}`, {
+          method: 'DELETE',
+        });
+      } catch {
+        // Local removal already succeeded
+      }
+    },
+    [fetchWithGoogleAuth]
+  );
 
   const generateVoice = useCallback(async () => {
+    if (!user) {
+      setError('Please sign in with your Gmail / Google account to generate voiceovers.');
+      return;
+    }
+
     const trimmed = script.trim();
     if (!trimmed) {
       setError('Enter or paste a script before generating a voiceover.');
@@ -333,7 +504,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     setError(null);
 
     try {
-      const response = await fetch('/api/tts', {
+      const response = await fetchWithGoogleAuth('/api/tts', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -428,6 +599,10 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       setHistory((prev) => [newClip, ...prev]);
       setActiveClipId(newClip.id);
       setAutoPlayNonce((n) => n + 1);
+
+      void saveTakeMetadataToFirestore(newClip).catch((syncErr) => {
+        console.warn('Take metadata sync skipped:', syncErr);
+      });
     } catch (err) {
       const message =
         err instanceof Error
@@ -438,6 +613,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       setIsGenerating(false);
     }
   }, [
+    user,
     script,
     language,
     tonePreset,
@@ -447,6 +623,8 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     speaker2Voice,
     srtSettings,
     resolveSpeakerDisplayName,
+    fetchWithGoogleAuth,
+    saveTakeMetadataToFirestore,
   ]);
 
   const selectClip = useCallback((clipId: string, shouldAutoPlay = true) => {
@@ -554,59 +732,72 @@ export function useGeminiTts(): UseGeminiTtsReturn {
             : clip
         )
       );
+      void syncTakeSrtToFirestore(clipId, srtText).catch(() => {});
     },
-    [history, srtSettings]
+    [history, srtSettings, syncTakeSrtToFirestore]
   );
 
-  const updateClipCues = useCallback((clipId: string, nextCues: SrtCue[]) => {
-    const normalized = nextCues.map((cue, idx) => ({
-      ...cue,
-      index: idx + 1,
-      endSec: Math.max(cue.startSec + 0.05, cue.endSec),
-    }));
-    const srtText = serializeSrt(normalized);
-    setHistory((prev) =>
-      prev.map((clip) =>
-        clip.id === clipId
-          ? {
-              ...clip,
-              srtCues: normalized,
-              srtText,
-            }
-          : clip
-      )
-    );
-  }, []);
-
-  const updateClipSrtText = useCallback((clipId: string, nextRawSrt: string) => {
-    const parsedCues = parseSrtText(nextRawSrt);
-    setHistory((prev) =>
-      prev.map((clip) =>
-        clip.id === clipId
-          ? {
-              ...clip,
-              srtText: nextRawSrt,
-              srtCues: parsedCues,
-            }
-          : clip
-      )
-    );
-  }, []);
-
-  const removeClip = useCallback((clipId: string) => {
-    setHistory((prev) => {
-      const clipToRemove = prev.find((c) => c.id === clipId);
-      if (clipToRemove) {
-        URL.revokeObjectURL(clipToRemove.wavUrl);
-        createdUrlsRef.current.delete(clipToRemove.wavUrl);
-      }
-      const next = prev.filter((c) => c.id !== clipId);
-      setActiveClipId((currentActive) =>
-        currentActive === clipId ? (next[0]?.id ?? null) : currentActive
+  const updateClipCues = useCallback(
+    (clipId: string, nextCues: SrtCue[]) => {
+      const normalized = nextCues.map((cue, idx) => ({
+        ...cue,
+        index: idx + 1,
+        endSec: Math.max(cue.startSec + 0.05, cue.endSec),
+      }));
+      const srtText = serializeSrt(normalized);
+      setHistory((prev) =>
+        prev.map((clip) =>
+          clip.id === clipId
+            ? {
+                ...clip,
+                srtCues: normalized,
+                srtText,
+              }
+            : clip
+        )
       );
-      return next;
-    });
-  }, []);
+      void syncTakeSrtToFirestore(clipId, srtText).catch(() => {});
+    },
+    [syncTakeSrtToFirestore]
+  );
+
+  const updateClipSrtText = useCallback(
+    (clipId: string, nextRawSrt: string) => {
+      const parsedCues = parseSrtText(nextRawSrt);
+      setHistory((prev) =>
+        prev.map((clip) =>
+          clip.id === clipId
+            ? {
+                ...clip,
+                srtText: nextRawSrt,
+                srtCues: parsedCues,
+              }
+            : clip
+        )
+      );
+      void syncTakeSrtToFirestore(clipId, nextRawSrt).catch(() => {});
+    },
+    [syncTakeSrtToFirestore]
+  );
+
+  const removeClip = useCallback(
+    (clipId: string) => {
+      setHistory((prev) => {
+        const clipToRemove = prev.find((c) => c.id === clipId);
+        if (clipToRemove) {
+          URL.revokeObjectURL(clipToRemove.wavUrl);
+          createdUrlsRef.current.delete(clipToRemove.wavUrl);
+        }
+        const next = prev.filter((c) => c.id !== clipId);
+        setActiveClipId((currentActive) =>
+          currentActive === clipId ? (next[0]?.id ?? null) : currentActive
+        );
+        return next;
+      });
+      void deleteTakeFromFirestore(clipId).catch(() => {});
+    },
+    [deleteTakeFromFirestore]
+  );
 
   const clearHistory = useCallback(() => {
     setHistory((prev) => {

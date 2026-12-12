@@ -9,11 +9,13 @@ import {
   ClipboardPaste,
   Eraser,
   FileText,
+  LogOut,
   Mic,
   Plus,
   Users,
   X,
 } from 'lucide-react';
+import { useAuth } from '../contexts/AuthContext';
 import { useGeminiTts } from '../hooks/useGeminiTts';
 import {
   BANGLA_VOICE_PRESETS,
@@ -34,6 +36,7 @@ const GEMINI_MALE_VOICES = GEMINI_VOICE_PRESETS.filter((v) => v.gender === 'Male
 const GEMINI_FEMALE_VOICES = GEMINI_VOICE_PRESETS.filter((v) => v.gender === 'Female');
 
 export const TtsStudio: React.FC = () => {
+  const { user, signOutUser } = useAuth();
   const {
     language,
     setLanguage,
@@ -190,10 +193,10 @@ export const TtsStudio: React.FC = () => {
     <div className="min-h-dvh bg-[#0B0D11] text-[#F3F5F8] flex flex-col">
       {/* Compact Sticky Top Bar (56px, strict 3-zone contract, <= 15% mobile sticky cap) */}
       <header className="sticky top-0 z-30 h-14 bg-[#0B0D11]/90 backdrop-blur-md border-b border-[#222836]">
-        <div className="max-w-7xl h-full mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-8">
+        <div className="max-w-7xl h-full mx-auto px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-4 lg:gap-8">
           <a
             href="#script-workspace"
-            className="text-base sm:text-lg font-bold tracking-tight text-[#F3F5F8] whitespace-nowrap shrink-0"
+            className="text-sm sm:text-lg font-bold tracking-tight text-[#F3F5F8] whitespace-nowrap shrink-0"
           >
             Voiceover Studio
           </a>
@@ -228,15 +231,49 @@ export const TtsStudio: React.FC = () => {
             </a>
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <PWAInstallButton />
             <button
               type="button"
               onClick={handleNewScript}
-              className="min-h-[38px] px-3.5 rounded-lg bg-[#1A1E28] hover:bg-[#232938] border border-[#2B3345] text-xs sm:text-sm font-medium text-[#F3F5F8] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+              className="min-h-[38px] px-2.5 sm:px-3.5 rounded-lg bg-[#1A1E28] hover:bg-[#232938] border border-[#2B3345] text-xs sm:text-sm font-medium text-[#F3F5F8] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
             >
               New Script
             </button>
+            {user && (
+              <div className="flex items-center gap-1.5 pl-1 border-l border-[#222836] shrink-0">
+                <div
+                  className="hidden sm:flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#13161D] border border-[#222836] max-w-[160px]"
+                  title={user.email ?? user.displayName ?? 'Signed in with Google'}
+                >
+                  {user.photoURL ? (
+                    <img
+                      src={user.photoURL}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="w-5 h-5 rounded-full shrink-0 object-cover"
+                    />
+                  ) : (
+                    <span className="w-5 h-5 rounded-full bg-amber-500/20 text-amber-400 text-[10px] font-bold inline-flex items-center justify-center shrink-0">
+                      {(user.displayName || user.email || 'G').slice(0, 1).toUpperCase()}
+                    </span>
+                  )}
+                  <span className="text-xs text-[#CBD5E1] truncate max-w-[110px]">
+                    {user.displayName || user.email}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void signOutUser()}
+                  aria-label="Sign out"
+                  title={`Sign out (${user.email ?? 'Google'})`}
+                  className="min-h-[38px] min-w-[38px] px-2 sm:px-2.5 rounded-lg bg-[#1A1E28] hover:bg-[#232938] border border-[#2B3345] text-xs font-medium text-[#CBD5E1] hover:text-amber-400 inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+                >
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden lg:inline">Sign Out</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </header>

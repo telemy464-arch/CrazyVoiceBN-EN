@@ -1,15 +1,74 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth, type DecodedIdToken } from 'firebase-admin/auth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+const firebaseConfigRaw = fs.readFileSync(
+  path.resolve(__dirname, 'firebase-applet-config.json'),
+  'utf8'
+);
+const firebaseConfig = JSON.parse(firebaseConfigRaw) as { projectId?: string };
+if (!firebaseConfig.projectId) {
+  throw new Error('firebase-applet-config.json is missing projectId');
+}
+
+const adminApp =
+  getApps().length > 0
+    ? getApp()
+    : initializeApp({
+        projectId: firebaseConfig.projectId,
+      });
+
+interface AuthenticatedRequest extends Request {
+  authUser?: DecodedIdToken;
+}
+
+async function requireGoogleAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const authHeader = req.headers.authorization || '';
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (!idToken) {
+    res.status(401).json({
+      error: 'Google sign-in is required before generating voices. Please sign in with your Gmail account.',
+    });
+    return;
+  }
+
+  try {
+    const decoded = await getAdminAuth(adminApp).verifyIdToken(idToken);
+    if (!decoded.uid || decoded.email_verified !== true || !decoded.email) {
+      res.status(401).json({
+        error: 'A verified Gmail / Google account is required to use Voiceover Studio.',
+      });
+      return;
+    }
+    req.authUser = decoded;
+    next();
+  } catch (err) {
+    console.warn(
+      '[Auth Middleware] ID token verification failed:',
+      err instanceof Error ? err.message : String(err)
+    );
+    res.status(401).json({
+      error: 'Your Google sign-in session expired or is invalid. Please sign in again.',
+    });
+  }
+}
 
 const ALLOWED_VOICES = new Set([
   'Puck',
@@ -388,7 +447,7 @@ async function startServer() {
   });
 
   // List stored cloned/replicated voices from Gemini Voices API
-  app.get('/api/voices', async (_req: Request, res: Response) => {
+  app.get('/api/voices', requireGoogleAuth, async (_req: Request, res: Response) => {
     try {
       const ai = getGenAIClient();
       const response = await ai.voices.list({ type: ['replicated'] });
@@ -411,7 +470,7 @@ async function startServer() {
   });
 
   // Create a replicated (cloned) voice using reference + consent 24kHz WAV audio
-  app.post('/api/voices/clone', async (req: Request, res: Response) => {
+  app.post('/api/voices/clone', requireGoogleAuth, async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as CloneVoiceRequestBody;
     const name =
       typeof body.name === 'string' && body.name.trim().length > 0
@@ -506,7 +565,7 @@ async function startServer() {
   });
 
   // Delete a stored cloned voice from Gemini Voices API
-  app.delete('/api/voices/:id', async (req: Request, res: Response) => {
+  app.delete('/api/voices/:id', requireGoogleAuth, async (req: Request, res: Response) => {
     const rawId = req.params.id;
     const id = typeof rawId === 'string' ? rawId.trim() : '';
     if (!id || !id.startsWith('voice_')) {
@@ -529,7 +588,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/tts', async (req: Request, res: Response) => {
+  app.post('/api/tts', requireGoogleAuth, async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as TtsRequestBody;
 
     const script = typeof body.script === 'string' ? body.script.trim() : '';

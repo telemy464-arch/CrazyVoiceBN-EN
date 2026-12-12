@@ -1,0 +1,621 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  Loader2,
+  Mic,
+  Square,
+  Trash2,
+  Upload,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import type { CloneVoiceInput } from '../hooks/useGeminiTts';
+import {
+  MANDATORY_CONSENT_PHRASE,
+  type ClonedVoice,
+  type LanguageId,
+  type SpeakerVoiceId,
+  type VoiceMode,
+} from '../types/tts';
+import { convertAudioBlobTo24kMonoWav, formatTimecode } from '../utils/audioExport';
+
+interface PreparedAudioSlot {
+  label: string;
+  wavUrl: string;
+  base64: string;
+  durationSec: number;
+}
+
+interface VoiceClonePanelProps {
+  language: LanguageId;
+  voiceMode: VoiceMode;
+  clonedVoices: ClonedVoice[];
+  speaker1Voice: SpeakerVoiceId;
+  speaker2Voice: SpeakerVoiceId;
+  isCloning: boolean;
+  cloneError: string | null;
+  onClearCloneError: () => void;
+  onCreateClone: (input: CloneVoiceInput) => Promise<ClonedVoice | null>;
+  onDeleteClone: (voiceId: string) => Promise<void>;
+  onAssignSpeaker1: (voiceId: string) => void;
+  onAssignSpeaker2: (voiceId: string) => void;
+  onClose?: () => void;
+}
+
+type RecordingSlot = 'sample' | 'consent';
+
+export const VoiceClonePanel: React.FC<VoiceClonePanelProps> = ({
+  language,
+  voiceMode,
+  clonedVoices,
+  speaker1Voice,
+  speaker2Voice,
+  isCloning,
+  cloneError,
+  onClearCloneError,
+  onCreateClone,
+  onDeleteClone,
+  onAssignSpeaker1,
+  onAssignSpeaker2,
+  onClose,
+}) => {
+  const [voiceName, setVoiceName] = useState<string>('');
+  const [sampleAudio, setSampleAudio] = useState<PreparedAudioSlot | null>(null);
+  const [consentAudio, setConsentAudio] = useState<PreparedAudioSlot | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [processingSlot, setProcessingSlot] = useState<RecordingSlot | null>(null);
+  const [recordingSlot, setRecordingSlot] = useState<RecordingSlot | null>(null);
+  const [recordingSec, setRecordingSec] = useState<number>(0);
+  const [successNotice, setSuccessNotice] = useState<string | null>(null);
+
+  const sampleInputRef = useRef<HTMLInputElement | null>(null);
+  const consentInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<BlobPart[]>([]);
+  const timerRef = useRef<number | null>(null);
+  const previewUrlsRef = useRef<Set<string>>(new Set());
+
+  const stopRecordingHardware = () => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const urls = previewUrlsRef.current;
+    return () => {
+      if (
+        mediaRecorderRef.current &&
+        mediaRecorderRef.current.state !== 'inactive'
+      ) {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore unmount stop error
+        }
+      }
+      stopRecordingHardware();
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
+
+  const setPreparedSlot = (slot: RecordingSlot, prepared: PreparedAudioSlot | null) => {
+    if (prepared) {
+      previewUrlsRef.current.add(prepared.wavUrl);
+    }
+    if (slot === 'sample') {
+      setSampleAudio((prev) => {
+        if (prev) {
+          URL.revokeObjectURL(prev.wavUrl);
+          previewUrlsRef.current.delete(prev.wavUrl);
+        }
+        return prepared;
+      });
+    } else {
+      setConsentAudio((prev) => {
+        if (prev) {
+          URL.revokeObjectURL(prev.wavUrl);
+          previewUrlsRef.current.delete(prev.wavUrl);
+        }
+        return prepared;
+      });
+    }
+  };
+
+  const processIncomingBlob = async (
+    slot: RecordingSlot,
+    blob: Blob,
+    label: string
+  ) => {
+    setProcessingSlot(slot);
+    setLocalError(null);
+    onClearCloneError();
+    try {
+      const converted = await convertAudioBlobTo24kMonoWav(blob);
+      setPreparedSlot(slot, {
+        label,
+        wavUrl: converted.wavUrl,
+        base64: converted.base64,
+        durationSec: converted.durationSec,
+      });
+    } catch (err) {
+      setLocalError(
+        err instanceof Error
+          ? err.message
+          : 'Could not process audio clip. Please try another recording or file.'
+      );
+    } finally {
+      setProcessingSlot(null);
+    }
+  };
+
+  const handleFilePick = async (
+    slot: RecordingSlot,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await processIncomingBlob(slot, file, file.name);
+  };
+
+  const startRecording = async (slot: RecordingSlot) => {
+    if (recordingSlot !== null) return;
+    setLocalError(null);
+    onClearCloneError();
+
+    if (
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setLocalError(
+        'Direct microphone recording is unavailable in this browser. Use the Upload button to select an audio file instead.'
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          channelCount: 1,
+        },
+      });
+      mediaStreamRef.current = stream;
+      chunksRef.current = [];
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg',
+      ];
+      const mimeType = preferredTypes.find((type) =>
+        MediaRecorder.isTypeSupported(type)
+      );
+
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          chunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        stopRecordingHardware();
+        const recordedType = recorder.mimeType || 'audio/webm';
+        const recordedBlob = new Blob(chunksRef.current, { type: recordedType });
+        setRecordingSlot(null);
+        setRecordingSec(0);
+        if (recordedBlob.size > 0) {
+          await processIncomingBlob(
+            slot,
+            recordedBlob,
+            slot === 'sample' ? 'Mic voice sample' : 'Mic consent clip'
+          );
+        }
+      };
+
+      setRecordingSlot(slot);
+      setRecordingSec(0);
+      recorder.start(250);
+
+      timerRef.current = window.setInterval(() => {
+        setRecordingSec((prev) => {
+          const next = prev + 1;
+          if (next >= 35) {
+            if (
+              mediaRecorderRef.current &&
+              mediaRecorderRef.current.state === 'recording'
+            ) {
+              mediaRecorderRef.current.stop();
+            }
+          }
+          return next;
+        });
+      }, 1000);
+    } catch (err) {
+      stopRecordingHardware();
+      setRecordingSlot(null);
+      setLocalError(
+        err instanceof Error && err.name === 'NotAllowedError'
+          ? 'Microphone permission was denied. Allow microphone access or upload a pre-recorded WAV/MP3 file.'
+          : 'Could not access microphone. Please check device permissions or upload an audio file.'
+      );
+    }
+  };
+
+  const stopRecording = () => {
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state === 'recording'
+    ) {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  const handleCreateClone = async () => {
+    setLocalError(null);
+    onClearCloneError();
+    setSuccessNotice(null);
+
+    const trimmedName = voiceName.trim();
+    if (!trimmedName) {
+      setLocalError('Enter a name for your cloned voice (e.g., My Studio Voice).');
+      return;
+    }
+    if (!sampleAudio) {
+      setLocalError('Record or upload a reference voice sample first.');
+      return;
+    }
+    if (!consentAudio) {
+      setLocalError('Record or upload the consent verification clip first.');
+      return;
+    }
+
+    const created = await onCreateClone({
+      name: trimmedName,
+      language,
+      sourceAudioBase64: sampleAudio.base64,
+      consentAudioBase64: consentAudio.base64,
+    });
+
+    if (created) {
+      setVoiceName('');
+      setPreparedSlot('sample', null);
+      setPreparedSlot('consent', null);
+      setSuccessNotice(`"${created.name}" cloned and selected as Speaker 1.`);
+    }
+  };
+
+  const activeError = localError || cloneError;
+
+  const renderSlotControls = (
+    slot: RecordingSlot,
+    title: string,
+    hint: string,
+    prepared: PreparedAudioSlot | null,
+    fileInputRef: React.RefObject<HTMLInputElement | null>
+  ) => {
+    const isRecordingThis = recordingSlot === slot;
+    const isProcessingThis = processingSlot === slot;
+    const disableOtherRecord = recordingSlot !== null && !isRecordingThis;
+
+    return (
+      <div className="rounded-xl bg-[#0D1016] border border-[#222836] p-3.5 space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h4 className="text-xs font-semibold text-[#F3F5F8]">{title}</h4>
+            <p className="mt-0.5 text-xs text-[#94A3B8] leading-relaxed">{hint}</p>
+          </div>
+          {prepared && (
+            <span className="font-mono text-[11px] tabular-nums text-amber-400 shrink-0 whitespace-nowrap">
+              {formatTimecode(prepared.durationSec)}
+            </span>
+          )}
+        </div>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm"
+          onChange={(e) => handleFilePick(slot, e)}
+          className="hidden"
+        />
+
+        {!prepared ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {isRecordingThis ? (
+              <button
+                type="button"
+                onClick={stopRecording}
+                className="min-h-[42px] px-3.5 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                <span className="font-mono tabular-nums">
+                  Stop ({formatTimecode(recordingSec)})
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={disableOtherRecord || isProcessingThis || isCloning}
+                onClick={() => startRecording(slot)}
+                className="min-h-[42px] px-3.5 rounded-lg bg-[#1A1E28] hover:bg-[#242B3A] disabled:opacity-40 border border-[#2B3345] text-xs font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
+              >
+                <Mic className="w-3.5 h-3.5 text-amber-400" />
+                <span>Record Mic</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={recordingSlot !== null || isProcessingThis || isCloning}
+              onClick={() => fileInputRef.current?.click()}
+              className="min-h-[42px] px-3.5 rounded-lg bg-[#1A1E28] hover:bg-[#242B3A] disabled:opacity-40 border border-[#2B3345] text-xs font-medium text-[#CBD5E1] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400"
+            >
+              {isProcessingThis ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                  <span>Converting to 24kHz WAV…</span>
+                </>
+              ) : (
+                <>
+                  <Upload className="w-3.5 h-3.5 text-[#94A3B8]" />
+                  <span>Upload Audio</span>
+                </>
+              )}
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-[#CBD5E1] truncate">
+                {prepared.label} · 24kHz WAV ready
+              </span>
+              <button
+                type="button"
+                disabled={isCloning}
+                onClick={() => setPreparedSlot(slot, null)}
+                className="min-h-[32px] px-2 rounded-md text-xs text-[#94A3B8] hover:text-red-300 hover:bg-[#1A1E28] transition-colors shrink-0 whitespace-nowrap"
+              >
+                Replace
+              </button>
+            </div>
+            <audio
+              controls
+              src={prepared.wavUrl}
+              className="w-full h-9 opacity-90"
+            />
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="rounded-xl bg-[#0F1218] border border-[#2A3142] p-3.5 sm:p-4 space-y-4">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold text-[#F3F5F8]">Voice Clone Studio</h3>
+          <p className="mt-0.5 text-xs text-[#94A3B8]">
+            Clone a custom voice with a short speech sample and consent verification.
+          </p>
+        </div>
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Voice Clone Studio"
+            className="min-h-[36px] min-w-[36px] rounded-lg text-[#94A3B8] hover:text-[#F3F5F8] hover:bg-[#1A1E28] inline-flex items-center justify-center shrink-0 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Saved Cloned Voices Library */}
+      {clonedVoices.length > 0 && (
+        <div className="space-y-2">
+          <div className="text-xs font-semibold text-[#94A3B8]">
+            Saved Cloned Voices ({clonedVoices.length})
+          </div>
+          <ul className="divide-y divide-[#222836] rounded-xl bg-[#0D1016] border border-[#222836]">
+            {clonedVoices.map((voice) => {
+              const isS1 = speaker1Voice === voice.id;
+              const isS2 = voiceMode === 'dual' && speaker2Voice === voice.id;
+              return (
+                <li
+                  key={voice.id}
+                  className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs sm:text-sm font-medium text-[#F3F5F8] truncate">
+                      {voice.name}
+                    </div>
+                    <div className="text-[11px] text-[#64748B]">
+                      {voice.language === 'bn' ? 'বাংলা' : 'English'}
+                      <span aria-hidden="true" className="mx-1.5">
+                        ·
+                      </span>
+                      <span>{voice.stored ? 'Saved in project' : 'Session key'}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onAssignSpeaker1(voice.id)}
+                      className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                        isS1
+                          ? 'bg-amber-500/15 border-amber-500/70 text-amber-400'
+                          : 'bg-[#1A1E28] border-[#262C3A] text-[#CBD5E1] hover:text-[#F3F5F8]'
+                      }`}
+                    >
+                      {voiceMode === 'dual'
+                        ? isS1
+                          ? 'Speaker 1 Active'
+                          : 'Use S1'
+                        : isS1
+                          ? 'Active Voice'
+                          : 'Select'}
+                    </button>
+
+                    {voiceMode === 'dual' && (
+                      <button
+                        type="button"
+                        onClick={() => onAssignSpeaker2(voice.id)}
+                        className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                          isS2
+                            ? 'bg-amber-500/15 border-amber-500/70 text-amber-400'
+                            : 'bg-[#1A1E28] border-[#262C3A] text-[#CBD5E1] hover:text-[#F3F5F8]'
+                        }`}
+                      >
+                        {isS2 ? 'Speaker 2 Active' : 'Use S2'}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => onDeleteClone(voice.id)}
+                      aria-label={`Delete cloned voice ${voice.name}`}
+                      title="Delete cloned voice"
+                      className="min-h-[36px] min-w-[36px] rounded-lg text-[#64748B] hover:text-red-400 hover:bg-[#1A1E28] inline-flex items-center justify-center transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {/* New Voice Clone Form */}
+      <div className="space-y-3">
+        <div>
+          <label
+            htmlFor="clone-voice-name"
+            className="block text-xs font-semibold text-[#CBD5E1] mb-1.5"
+          >
+            Cloned Voice Name
+          </label>
+          <input
+            id="clone-voice-name"
+            type="text"
+            value={voiceName}
+            onChange={(e) => {
+              setVoiceName(e.target.value);
+              if (localError) setLocalError(null);
+            }}
+            placeholder="e.g., My Studio Voice"
+            maxLength={60}
+            className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#0D1016] border border-[#262C3A] text-sm text-[#F3F5F8] placeholder:text-[#64748B] focus:outline-none focus:border-amber-500 transition-colors"
+          />
+        </div>
+
+        {renderSlotControls(
+          'sample',
+          '1. Reference Voice Sample (10–30s)',
+          'Record or upload clean speech in the voice you want to clone (Bangla or English).',
+          sampleAudio,
+          sampleInputRef
+        )}
+
+        <div className="space-y-2">
+          <div className="rounded-xl bg-[#141923] border border-[#262C3A] p-3">
+            <div className="text-[11px] font-semibold text-amber-400 mb-1">
+              Mandatory Consent Statement (Read Aloud)
+            </div>
+            <p className="text-xs text-[#E2E8F0] leading-relaxed select-all">
+              &ldquo;{MANDATORY_CONSENT_PHRASE}&rdquo;
+            </p>
+          </div>
+
+          {renderSlotControls(
+            'consent',
+            '2. Spoken Consent Clip (Same Speaker)',
+            'Record or upload the same speaker reading the consent sentence above.',
+            consentAudio,
+            consentInputRef
+          )}
+        </div>
+
+        {activeError && (
+          <div
+            role="alert"
+            className="rounded-xl bg-red-950/40 border border-red-500/40 p-3 flex items-start gap-2.5"
+          >
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <p className="min-w-0 flex-1 text-xs text-red-200/90 leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+              {activeError}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setLocalError(null);
+                onClearCloneError();
+              }}
+              aria-label="Dismiss clone error"
+              className="min-h-[28px] min-w-[28px] rounded-md text-red-300 hover:text-red-100 inline-flex items-center justify-center shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {successNotice && (
+          <div
+            role="status"
+            className="rounded-xl bg-emerald-950/35 border border-emerald-500/40 p-3 flex items-center gap-2 text-xs text-emerald-200"
+          >
+            <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span className="min-w-0 break-words">{successNotice}</span>
+          </div>
+        )}
+
+        <button
+          type="button"
+          disabled={
+            isCloning ||
+            processingSlot !== null ||
+            recordingSlot !== null ||
+            !voiceName.trim() ||
+            !sampleAudio ||
+            !consentAudio
+          }
+          onClick={handleCreateClone}
+          className="w-full min-h-[46px] px-4 rounded-xl bg-[#1E2432] hover:bg-[#273042] disabled:opacity-45 disabled:cursor-not-allowed border border-amber-500/50 text-amber-300 text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
+        >
+          {isCloning ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Cloning Voice Profile…</span>
+            </>
+          ) : (
+            <>
+              <UserCheck className="w-4 h-4" />
+              <span>Create Voice Clone</span>
+            </>
+          )}
+        </button>
+      </div>
+    </div>
+  );
+};

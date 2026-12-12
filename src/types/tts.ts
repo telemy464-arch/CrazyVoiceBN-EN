@@ -1,0 +1,626 @@
+export type LanguageId = 'bn' | 'en';
+
+export type TonePresetId = 'viral' | 'tech' | 'storytelling' | 'custom';
+
+export type VoiceMode = 'single' | 'dual';
+
+export type GeminiVoiceName =
+  | 'Puck'
+  | 'Fenrir'
+  | 'Charon'
+  | 'Orus'
+  | 'Achird'
+  | 'Algenib'
+  | 'Algieba'
+  | 'Alnilam'
+  | 'Enceladus'
+  | 'Iapetus'
+  | 'Rasalgethi'
+  | 'Sadachbia'
+  | 'Sadaltager'
+  | 'Schedar'
+  | 'Umbriel'
+  | 'Zubenelgenubi'
+  | 'Kore'
+  | 'Zephyr'
+  | 'Aoede'
+  | 'Leda'
+  | 'Sulafat'
+  | 'Vindemiatrix'
+  | 'Achernar'
+  | 'Autonoe'
+  | 'Callirrhoe'
+  | 'Despina'
+  | 'Erinome'
+  | 'Gacrux'
+  | 'Laomedeia'
+  | 'Pulcherrima';
+
+export type BanglaVoiceModelId =
+  | 'bn-nabanita'
+  | 'bn-pradeep'
+  | 'bn-tanishaa'
+  | 'bn-bashkar'
+  | 'bn-mithila'
+  | 'bn-ayan'
+  | 'bn-katha'
+  | 'bn-rudra';
+
+export type SpeakerVoiceId = BanglaVoiceModelId | GeminiVoiceName | string;
+
+export interface ClonedVoice {
+  id: string; // Gemini voice_... or voicekey_... identifier
+  name: string;
+  language: LanguageId;
+  createdAt: number;
+  expireTime?: string;
+  stored: boolean;
+}
+
+export interface SrtSettings {
+  enabled: boolean;
+  wordsPerLine: number;
+  linesPerCue: number;
+  stripSpeakerLabels: boolean;
+}
+
+export interface SrtCue {
+  index: number;
+  startSec: number;
+  endSec: number;
+  lines: string[];
+}
+
+export const DEFAULT_SRT_SETTINGS: SrtSettings = {
+  enabled: true,
+  wordsPerLine: 10,
+  linesPerCue: 1,
+  stripSpeakerLabels: true,
+};
+
+export interface LanguageOption {
+  id: LanguageId;
+  label: string;
+  shortLabel: string;
+  speechGuidance: string;
+}
+
+export interface TonePresetOption {
+  id: TonePresetId;
+  label: string;
+  shortDescription: string;
+  styleInstruction: string;
+}
+
+export interface VoicePreset {
+  id: SpeakerVoiceId;
+  baseVoiceName: GeminiVoiceName;
+  category: 'bangla' | 'gemini';
+  name: string;
+  shortName: string;
+  gender: 'Male' | 'Female';
+  region?: string;
+  profile: string;
+  bestFor: string;
+}
+
+export interface GenerateTtsRequest {
+  script: string;
+  language: LanguageId;
+  tonePreset: TonePresetId;
+  customTone?: string;
+  voiceMode: VoiceMode;
+  speaker1Voice: SpeakerVoiceId;
+  speaker2Voice?: SpeakerVoiceId;
+  speaker1Label?: string;
+  speaker2Label?: string;
+}
+
+export interface GenerateTtsResponse {
+  audioBase64: string;
+  mimeType: string;
+  model: string;
+}
+
+export interface VoiceClip {
+  id: string;
+  takeNumber: number;
+  createdAt: number;
+  script: string;
+  excerpt: string;
+  language: LanguageId;
+  languageLabel: string;
+  tonePreset: TonePresetId;
+  toneLabel: string;
+  voiceMode: VoiceMode;
+  speakersSummary: string;
+  wavBlob: Blob;
+  wavUrl: string;
+  mp3Blob?: Blob;
+  durationSec: number;
+  waveformPeaks: number[];
+  srtText: string;
+  srtCues: SrtCue[];
+  srtSettings: SrtSettings;
+}
+
+export const MANDATORY_CONSENT_PHRASE =
+  'I am the owner of this voice and have consented to the creation of a synthetic model of my voice through the use of Google Cloud.';
+
+export function isClonedVoiceId(voiceId: string): boolean {
+  return voiceId.startsWith('voice_') || voiceId.startsWith('voicekey_');
+}
+
+export const LANGUAGE_OPTIONS: LanguageOption[] = [
+  {
+    id: 'bn',
+    label: 'বাংলা (Clear & Energetic)',
+    shortLabel: 'বাংলা',
+    speechGuidance:
+      'Speak natural, fluent, crystal-clear standard Bengali (Bangla) with crisp articulation of every Bengali word, consonant, and English loanword, maintaining energetic modern creator delivery.',
+  },
+  {
+    id: 'en',
+    label: 'English (Clear & Energetic)',
+    shortLabel: 'English',
+    speechGuidance:
+      'Speak crystal-clear, fluent, energetic modern English with sharp diction, punchy rhythm, and zero mumbling.',
+  },
+];
+
+export const TONE_PRESETS: TonePresetOption[] = [
+  {
+    id: 'viral',
+    label: 'Viral High-Energetic (High Pitch)',
+    shortDescription: 'High-energy, slightly high-pitched upbeat hook delivery',
+    styleInstruction:
+      'Deliver with crystal-clear pronunciation, very high energy, enthusiastic excitement, a slightly high-pitched upbeat tone, crisp fast-moving pacing, and strong vocal emphasis on hook words and key revelations so listeners stay completely hooked and cannot drop off.',
+  },
+  {
+    id: 'tech',
+    label: 'Tech / Fact Reels',
+    shortDescription: 'Fast, sharp, engaging explainer narrator tone',
+    styleInstruction:
+      'Fast, sharp, confident, engaging tech and fact reels narrator tone. Crisp pauses before punchlines, clear enunciation of numbers and technical terms, tight modern pacing.',
+  },
+  {
+    id: 'storytelling',
+    label: 'Storytelling',
+    shortDescription: 'Warm, expressive, dramatic cinematic pacing',
+    styleInstruction:
+      'Warm, deeply expressive storytelling voice with dramatic pacing, natural emotional rise and fall, clear articulation, and immersive narrative presence.',
+  },
+  {
+    id: 'custom',
+    label: 'Custom Tone',
+    shortDescription: 'Write your own custom voice & pacing direction',
+    styleInstruction: '',
+  },
+];
+
+export const BANGLA_VOICE_PRESETS: VoicePreset[] = [
+  {
+    id: 'bn-nabanita',
+    baseVoiceName: 'Sulafat',
+    category: 'bangla',
+    name: 'Nabanita / Nobonita (নবনীতা)',
+    shortName: 'Nabanita (বাংলা)',
+    gender: 'Female',
+    region: 'Dhaka · bn-BD',
+    profile: 'Warm & Crystal-Clear Bangla',
+    bestFor: 'YouTube, Reels & Natural Narration',
+  },
+  {
+    id: 'bn-pradeep',
+    baseVoiceName: 'Iapetus',
+    category: 'bangla',
+    name: 'Pradeep (প্রদীপ)',
+    shortName: 'Pradeep (বাংলা)',
+    gender: 'Male',
+    region: 'Dhaka · bn-BD',
+    profile: 'Clear & Authoritative',
+    bestFor: 'Bangla Documentary & Commentary',
+  },
+  {
+    id: 'bn-tanishaa',
+    baseVoiceName: 'Erinome',
+    category: 'bangla',
+    name: 'Tanishaa (তানিশা)',
+    shortName: 'Tanishaa (বাংলা)',
+    gender: 'Female',
+    region: 'Kolkata · bn-IN',
+    profile: 'Bright & Expressive',
+    bestFor: 'Kolkata Reels, Shorts & Lifestyle',
+  },
+  {
+    id: 'bn-bashkar',
+    baseVoiceName: 'Rasalgethi',
+    category: 'bangla',
+    name: 'Bashkar (ভাস্কর)',
+    shortName: 'Bashkar (বাংলা)',
+    gender: 'Male',
+    region: 'Kolkata · bn-IN',
+    profile: 'Bold & Informative',
+    bestFor: 'News, Explainers & Tech Facts',
+  },
+  {
+    id: 'bn-mithila',
+    baseVoiceName: 'Laomedeia',
+    category: 'bangla',
+    name: 'Mithila (মিথিলা)',
+    shortName: 'Mithila (বাংলা)',
+    gender: 'Female',
+    region: 'Dhaka · bn-BD',
+    profile: 'High-Energy & Upbeat',
+    bestFor: 'Viral Hooks & Fast Bangla Shorts',
+  },
+  {
+    id: 'bn-ayan',
+    baseVoiceName: 'Sadachbia',
+    category: 'bangla',
+    name: 'Ayan (আয়ান)',
+    shortName: 'Ayan (বাংলা)',
+    gender: 'Male',
+    region: 'Dhaka · bn-BD',
+    profile: 'Lively & Fast-Paced',
+    bestFor: 'Tech Reviews & Dynamic Reels',
+  },
+  {
+    id: 'bn-katha',
+    baseVoiceName: 'Vindemiatrix',
+    category: 'bangla',
+    name: 'Katha (কথা)',
+    shortName: 'Katha (বাংলা)',
+    gender: 'Female',
+    region: 'Dhaka / Kolkata',
+    profile: 'Gentle & Cinematic',
+    bestFor: 'Audiobooks, Stories & Poetry',
+  },
+  {
+    id: 'bn-rudra',
+    baseVoiceName: 'Algieba',
+    category: 'bangla',
+    name: 'Rudra (রুদ্র)',
+    shortName: 'Rudra (বাংলা)',
+    gender: 'Male',
+    region: 'Kolkata / Dhaka',
+    profile: 'Deep & Smooth',
+    bestFor: 'Mystery, History & Dramatic Tales',
+  },
+];
+
+export const GEMINI_VOICE_PRESETS: VoicePreset[] = [
+  // Male Gemini TTS Prebuilt Voices (16)
+  {
+    id: 'Puck',
+    baseVoiceName: 'Puck',
+    category: 'gemini',
+    name: 'Puck',
+    shortName: 'Puck',
+    gender: 'Male',
+    profile: 'Bright & Upbeat',
+    bestFor: 'Viral Reels & Hooks',
+  },
+  {
+    id: 'Fenrir',
+    baseVoiceName: 'Fenrir',
+    category: 'gemini',
+    name: 'Fenrir',
+    shortName: 'Fenrir',
+    gender: 'Male',
+    profile: 'Excitable & Punchy',
+    bestFor: 'Tech Explainers',
+  },
+  {
+    id: 'Charon',
+    baseVoiceName: 'Charon',
+    category: 'gemini',
+    name: 'Charon',
+    shortName: 'Charon',
+    gender: 'Male',
+    profile: 'Deep & Informative',
+    bestFor: 'Storytelling & Facts',
+  },
+  {
+    id: 'Orus',
+    baseVoiceName: 'Orus',
+    category: 'gemini',
+    name: 'Orus',
+    shortName: 'Orus',
+    gender: 'Male',
+    profile: 'Firm & Confident',
+    bestFor: 'News & Commentary',
+  },
+  {
+    id: 'Iapetus',
+    baseVoiceName: 'Iapetus',
+    category: 'gemini',
+    name: 'Iapetus',
+    shortName: 'Iapetus',
+    gender: 'Male',
+    profile: 'Clear & Steady',
+    bestFor: 'Documentaries & Guides',
+  },
+  {
+    id: 'Sadachbia',
+    baseVoiceName: 'Sadachbia',
+    category: 'gemini',
+    name: 'Sadachbia',
+    shortName: 'Sadachbia',
+    gender: 'Male',
+    profile: 'Lively & Energetic',
+    bestFor: 'Fast Social Creators',
+  },
+  {
+    id: 'Rasalgethi',
+    baseVoiceName: 'Rasalgethi',
+    category: 'gemini',
+    name: 'Rasalgethi',
+    shortName: 'Rasalgethi',
+    gender: 'Male',
+    profile: 'Informative Pro',
+    bestFor: 'Tutorials & News',
+  },
+  {
+    id: 'Algieba',
+    baseVoiceName: 'Algieba',
+    category: 'gemini',
+    name: 'Algieba',
+    shortName: 'Algieba',
+    gender: 'Male',
+    profile: 'Smooth & Resonant',
+    bestFor: 'Audiobooks & History',
+  },
+  {
+    id: 'Algenib',
+    baseVoiceName: 'Algenib',
+    category: 'gemini',
+    name: 'Algenib',
+    shortName: 'Algenib',
+    gender: 'Male',
+    profile: 'Gravelly & Textured',
+    bestFor: 'Trailers & Thrillers',
+  },
+  {
+    id: 'Achird',
+    baseVoiceName: 'Achird',
+    category: 'gemini',
+    name: 'Achird',
+    shortName: 'Achird',
+    gender: 'Male',
+    profile: 'Friendly & Soft',
+    bestFor: 'Conversational Podcasts',
+  },
+  {
+    id: 'Sadaltager',
+    baseVoiceName: 'Sadaltager',
+    category: 'gemini',
+    name: 'Sadaltager',
+    shortName: 'Sadaltager',
+    gender: 'Male',
+    profile: 'Knowledgeable',
+    bestFor: 'Science & Education',
+  },
+  {
+    id: 'Schedar',
+    baseVoiceName: 'Schedar',
+    category: 'gemini',
+    name: 'Schedar',
+    shortName: 'Schedar',
+    gender: 'Male',
+    profile: 'Even & Balanced',
+    bestFor: 'Voiceover Essays',
+  },
+  {
+    id: 'Umbriel',
+    baseVoiceName: 'Umbriel',
+    category: 'gemini',
+    name: 'Umbriel',
+    shortName: 'Umbriel',
+    gender: 'Male',
+    profile: 'Easy-going',
+    bestFor: 'Casual Dialogue',
+  },
+  {
+    id: 'Alnilam',
+    baseVoiceName: 'Alnilam',
+    category: 'gemini',
+    name: 'Alnilam',
+    shortName: 'Alnilam',
+    gender: 'Male',
+    profile: 'Firm & Direct',
+    bestFor: 'Product Launches',
+  },
+  {
+    id: 'Enceladus',
+    baseVoiceName: 'Enceladus',
+    category: 'gemini',
+    name: 'Enceladus',
+    shortName: 'Enceladus',
+    gender: 'Male',
+    profile: 'Breathy & Intimate',
+    bestFor: 'Late-Night Storytelling',
+  },
+  {
+    id: 'Zubenelgenubi',
+    baseVoiceName: 'Zubenelgenubi',
+    category: 'gemini',
+    name: 'Zubenelgenubi',
+    shortName: 'Zubenelgenubi',
+    gender: 'Male',
+    profile: 'Relaxed & Casual',
+    bestFor: 'Vlogs & Reactions',
+  },
+
+  // Female Gemini TTS Prebuilt Voices (14)
+  {
+    id: 'Kore',
+    baseVoiceName: 'Kore',
+    category: 'gemini',
+    name: 'Kore',
+    shortName: 'Kore',
+    gender: 'Female',
+    profile: 'Firm & Crystal-Clear',
+    bestFor: 'High-Energy Reels',
+  },
+  {
+    id: 'Zephyr',
+    baseVoiceName: 'Zephyr',
+    category: 'gemini',
+    name: 'Zephyr',
+    shortName: 'Zephyr',
+    gender: 'Female',
+    profile: 'Bright & Expressive',
+    bestFor: 'Bangla & English Hooks',
+  },
+  {
+    id: 'Aoede',
+    baseVoiceName: 'Aoede',
+    category: 'gemini',
+    name: 'Aoede',
+    shortName: 'Aoede',
+    gender: 'Female',
+    profile: 'Warm & Breezy',
+    bestFor: 'Narrative & Stories',
+  },
+  {
+    id: 'Leda',
+    baseVoiceName: 'Leda',
+    category: 'gemini',
+    name: 'Leda',
+    shortName: 'Leda',
+    gender: 'Female',
+    profile: 'Vibrant & Youthful',
+    bestFor: 'Fast Social Shorts',
+  },
+  {
+    id: 'Sulafat',
+    baseVoiceName: 'Sulafat',
+    category: 'gemini',
+    name: 'Sulafat',
+    shortName: 'Sulafat',
+    gender: 'Female',
+    profile: 'Warm & Natural',
+    bestFor: 'Bangla & Global Narration',
+  },
+  {
+    id: 'Vindemiatrix',
+    baseVoiceName: 'Vindemiatrix',
+    category: 'gemini',
+    name: 'Vindemiatrix',
+    shortName: 'Vindemiatrix',
+    gender: 'Female',
+    profile: 'Gentle & Poetic',
+    bestFor: 'Storytelling & Audiobooks',
+  },
+  {
+    id: 'Erinome',
+    baseVoiceName: 'Erinome',
+    category: 'gemini',
+    name: 'Erinome',
+    shortName: 'Erinome',
+    gender: 'Female',
+    profile: 'Crisp & Articulate',
+    bestFor: 'Explainers & Podcasts',
+  },
+  {
+    id: 'Laomedeia',
+    baseVoiceName: 'Laomedeia',
+    category: 'gemini',
+    name: 'Laomedeia',
+    shortName: 'Laomedeia',
+    gender: 'Female',
+    profile: 'Upbeat & Energetic',
+    bestFor: 'Viral Shorts & Promos',
+  },
+  {
+    id: 'Achernar',
+    baseVoiceName: 'Achernar',
+    category: 'gemini',
+    name: 'Achernar',
+    shortName: 'Achernar',
+    gender: 'Female',
+    profile: 'Soft & High-Pitched',
+    bestFor: 'Friendly Guides & Reels',
+  },
+  {
+    id: 'Autonoe',
+    baseVoiceName: 'Autonoe',
+    category: 'gemini',
+    name: 'Autonoe',
+    shortName: 'Autonoe',
+    gender: 'Female',
+    profile: 'Bright & Polished',
+    bestFor: 'Lifestyle & Tech Reviews',
+  },
+  {
+    id: 'Callirrhoe',
+    baseVoiceName: 'Callirrhoe',
+    category: 'gemini',
+    name: 'Callirrhoe',
+    shortName: 'Callirrhoe',
+    gender: 'Female',
+    profile: 'Easy-going & Calm',
+    bestFor: 'Conversational Dialogue',
+  },
+  {
+    id: 'Despina',
+    baseVoiceName: 'Despina',
+    category: 'gemini',
+    name: 'Despina',
+    shortName: 'Despina',
+    gender: 'Female',
+    profile: 'Smooth & Silky',
+    bestFor: 'Commercial & Brand Reads',
+  },
+  {
+    id: 'Gacrux',
+    baseVoiceName: 'Gacrux',
+    category: 'gemini',
+    name: 'Gacrux',
+    shortName: 'Gacrux',
+    gender: 'Female',
+    profile: 'Mature & Grounded',
+    bestFor: 'Documentaries & News',
+  },
+  {
+    id: 'Pulcherrima',
+    baseVoiceName: 'Pulcherrima',
+    category: 'gemini',
+    name: 'Pulcherrima',
+    shortName: 'Pulcherrima',
+    gender: 'Female',
+    profile: 'Forward & Confident',
+    bestFor: 'Bold Hooks & Announcements',
+  },
+];
+
+export const VOICE_PRESETS: VoicePreset[] = [
+  ...BANGLA_VOICE_PRESETS,
+  ...GEMINI_VOICE_PRESETS,
+];
+
+export function findVoicePreset(voiceId: string): VoicePreset | undefined {
+  return VOICE_PRESETS.find((v) => v.id === voiceId);
+}
+
+export const SAMPLE_SCRIPTS: Record<LanguageId, { single: string; dual: string }> = {
+  bn: {
+    single:
+      'থামুন! আপনার স্মার্টফোনের এই একটা সিক্রেট সেটিংস অন করলেই ব্যাটারি ব্যাকআপ হবে ডাবল! হ্যাঁ, ঠিকই শুনেছেন! আমরা অনেকেই জানি না, ব্যাকগ্রাউন্ডে লুকিয়ে থাকা এই ফিচারটা প্রতিদিন আমাদের ফোনের ৪০ পার্সেন্ট চার্জ শেষ করে দেয়। চলুন, মাত্র ১০ সেকেন্ডে দেখে নিই কীভাবে এটি বন্ধ করবেন!',
+    dual: `Speaker 1: আরে! তুমি কি জানো, নতুন AI টুল দিয়ে এখন মাত্র ৩০ সেকেন্ডেই প্রো-লেভেল বাংলা ভয়েসওভার বানানো যায়?
+Speaker 2: সত্যি বলছো?! আমি তো ভাবতাম বাংলা উচ্চারণ একদম রোবটিক শোনায়!
+Speaker 1: একদমই না! এখন তো হাই-এনার্জি রিলস, টেক ফ্যাক্টস, এমনকি ডুয়াল ডায়ালগও শোনায় একদম স্টুডিও রেকর্ডিংয়ের মতো!
+Speaker 2: দারুণ তো! চলো এখনই একটা স্ক্রিপ্ট টেস্ট করে দেখি!`,
+  },
+  en: {
+    single:
+      'Stop scrolling right now! One hidden setting inside your smartphone is quietly draining up to forty percent of your battery every single day. The crazy part? It takes less than ten seconds to turn off, and your phone will immediately run faster and cooler. Let me show you exactly where it is!',
+    dual: `Speaker 1: Wait, did you actually record that entire tech reel voiceover in under thirty seconds?
+Speaker 2: Yep! Zero microphone setup, zero background noise, and it exports straight to MP3 and WAV.
+Speaker 1: No wonder the pacing sounds so crisp! Even the hook words hit like a broadcast studio.
+Speaker 2: Ready to test the next script? Hit generate and listen!`,
+  },
+};
+
+export const PLAYBACK_SPEEDS = [0.75, 1, 1.15, 1.25, 1.5] as const;

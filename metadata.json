@@ -1,0 +1,6 @@
+{
+  "name": "Voiceover Studio",
+  "description": "Dedicated mobile-friendly AI Voiceover Studio for Bangla and English scripts with Gemini TTS, Single Voice and Dual Dialogue modes, interactive waveform player, and direct MP3 and WAV downloads.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

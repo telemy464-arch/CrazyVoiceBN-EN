@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Hind Siliguri", ui-sans-serif, system-ui, sans-serif;
+  --font-bangla: "Hind Siliguri", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-console-bg: #0B0D11;
+  --color-console-surface: #13161D;
+  --color-console-raised: #1A1E28;
+  --color-console-border: #262C3A;
+  --color-console-ink: #F3F5F8;
+  --color-console-muted: #94A3B8;
+  --color-console-accent: #F59E0B;
+}
+
+@layer base {
+  html {
+    background-color: #0B0D11;
+    color: #F3F5F8;
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    min-height: 100dvh;
+    overflow-x: hidden;
+  }
+
+  /* Optical compensation for light text on dark console surfaces */
+  h1, h2, h3 {
+    letter-spacing: -0.015em;
+    text-wrap: balance;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+/* Subtle custom dark scrollbar for script textarea and history */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0B0D11;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #262C3A;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #363F52;
+}
+
+@keyframes eq-bar {
+  0%, 100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-eq-1 {
+  animation: eq-bar 0.72s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-eq-2 {
+  animation: eq-bar 0.58s cubic-bezier(0.16, 1, 0.3, 1) 0.14s infinite;
+}
+
+.animate-eq-3 {
+  animation: eq-bar 0.66s cubic-bezier(0.16, 1, 0.3, 1) 0.28s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-eq-1,
+  .animate-eq-2,
+  .animate-eq-3 {
+    animation: none;
+  }
+}

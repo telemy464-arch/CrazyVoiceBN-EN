@@ -20,6 +20,7 @@ import {
   TONE_PRESETS,
   type AnalyzeEmotionsResponse,
   type ClonedVoice,
+  type DemoStatus,
   type EmotionBeat,
   type GenerateTtsResponse,
   type LanguageId,
@@ -148,6 +149,10 @@ export interface UseGeminiTtsReturn {
   clearHistory: () => void;
   customApiKey: string;
   hasCustomApiKey: boolean;
+  demoStatus: DemoStatus | null;
+  requiresOwnApiKey: boolean;
+  apiKeyPromptNonce: number;
+  refreshDemoStatus: () => Promise<void>;
   saveCustomApiKey: (nextKey: string) => void;
   clearCustomApiKey: () => void;
 }
@@ -223,6 +228,8 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const [customApiKey, setCustomApiKeyState] = useState<string>(() =>
     readStoredCustomApiKey(user?.uid)
   );
+  const [demoStatus, setDemoStatus] = useState<DemoStatus | null>(null);
+  const [apiKeyPromptNonce, setApiKeyPromptNonce] = useState<number>(0);
 
   useAutoUpdateBusy(
     'tts-busy',
@@ -283,8 +290,37 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     setEmotionAnalysisError(null);
   }, [user?.uid]);
 
-  useEffect(() => {
+  const refreshDemoStatus = useCallback(async () => {
     if (!user?.uid) {
+      setDemoStatus(null);
+      return;
+    }
+    try {
+      const token = await getIdToken();
+      if (!token) return;
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${token}`,
+      };
+      if (customApiKey) {
+        headers['X-Custom-Gemini-Key'] = customApiKey;
+      }
+      const res = await fetch('/api/demo-status', { headers });
+      if (!res.ok) return;
+      const data = (await res.json()) as DemoStatus;
+      if (data && typeof data.demoLimitSec === 'number') {
+        setDemoStatus(data);
+      }
+    } catch {
+      // Non-blocking sync
+    }
+  }, [user?.uid, getIdToken, customApiKey]);
+
+  useEffect(() => {
+    void refreshDemoStatus();
+  }, [refreshDemoStatus]);
+
+  useEffect(() => {
+    if (!user?.uid || !customApiKey) {
       return;
     }
 
@@ -294,15 +330,11 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         const token = await getIdToken();
         if (!token || cancelled) return;
 
-        const headers: Record<string, string> = {
-          Authorization: `Bearer ${token}`,
-        };
-        if (customApiKey) {
-          headers['X-Custom-Gemini-Key'] = customApiKey;
-        }
-
         const res = await fetch('/api/voices', {
-          headers,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'X-Custom-Gemini-Key': customApiKey,
+          },
         });
         if (!res.ok || cancelled) return;
         const data = await res.json();
@@ -417,8 +449,23 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     [clonedVoices]
   );
 
+  const syncDemoAndPromptFromPayload = useCallback((payload: unknown) => {
+    if (!payload || typeof payload !== 'object') return;
+    const obj = payload as { demoStatus?: unknown; code?: unknown };
+    if (obj.demoStatus && typeof obj.demoStatus === 'object') {
+      setDemoStatus(obj.demoStatus as DemoStatus);
+    }
+    if (obj.code === 'API_KEY_REQUIRED' || obj.code === 'API_KEY_INVALID') {
+      setApiKeyPromptNonce((n) => n + 1);
+    }
+  }, []);
+
   const fetchWithGoogleAuth = useCallback(
-    async (url: string, init: RequestInit): Promise<Response> => {
+    async (
+      url: string,
+      init: RequestInit,
+      timeoutMs = 30000
+    ): Promise<Response> => {
       const token = await getIdToken();
       if (!token) {
         throw new Error(
@@ -426,27 +473,41 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         );
       }
 
-      const buildInit = (authToken: string): RequestInit => {
+      const executeAttempt = async (authToken: string): Promise<Response> => {
+        const controller = new AbortController();
+        const timerId = window.setTimeout(() => controller.abort(), timeoutMs);
         const extraHeaders: Record<string, string> = {
           Authorization: `Bearer ${authToken}`,
         };
         if (customApiKey) {
           extraHeaders['X-Custom-Gemini-Key'] = customApiKey;
         }
-        return {
-          ...init,
-          headers: {
-            ...(init.headers ?? {}),
-            ...extraHeaders,
-          },
-        };
+        try {
+          return await fetch(url, {
+            ...init,
+            signal: controller.signal,
+            headers: {
+              ...(init.headers ?? {}),
+              ...extraHeaders,
+            },
+          });
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            throw new Error(
+              'The request took too long and was stopped automatically. Please try again.'
+            );
+          }
+          throw err;
+        } finally {
+          window.clearTimeout(timerId);
+        }
       };
 
-      const response = await fetch(url, buildInit(token));
+      const response = await executeAttempt(token);
       if (response.status === 401) {
         const refreshed = await getIdToken(true);
         if (refreshed && refreshed !== token) {
-          return fetch(url, buildInit(refreshed));
+          return executeAttempt(refreshed);
         }
       }
       return response;
@@ -551,18 +612,24 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       setCloneError(null);
 
       try {
-        const response = await fetchWithGoogleAuth('/api/voices/clone', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
+        const response = await fetchWithGoogleAuth(
+          '/api/voices/clone',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(input),
           },
-          body: JSON.stringify(input),
-        });
+          45000
+        );
 
         const contentType = response.headers.get('content-type') || '';
         const payload = contentType.includes('application/json')
           ? await response.json()
           : { error: await response.text() };
+
+        syncDemoAndPromptFromPayload(payload);
 
         if (!response.ok) {
           const message =
@@ -596,7 +663,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         setIsCloning(false);
       }
     },
-    [fetchWithGoogleAuth]
+    [fetchWithGoogleAuth, syncDemoAndPromptFromPayload]
   );
 
   const deleteClonedVoice = useCallback(
@@ -640,24 +707,30 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     setEmotionAnalysisError(null);
 
     try {
-      const response = await fetchWithGoogleAuth('/api/emotions/analyze', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+      const response = await fetchWithGoogleAuth(
+        '/api/emotions/analyze',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            script: trimmed,
+            language,
+            voiceMode,
+            speaker1Label: 'Speaker 1',
+            speaker2Label: 'Speaker 2',
+          }),
         },
-        body: JSON.stringify({
-          script: trimmed,
-          language,
-          voiceMode,
-          speaker1Label: 'Speaker 1',
-          speaker2Label: 'Speaker 2',
-        }),
-      });
+        28000
+      );
 
       const contentType = response.headers.get('content-type') || '';
       const payload = contentType.includes('application/json')
         ? await response.json()
         : { error: await response.text() };
+
+      syncDemoAndPromptFromPayload(payload);
 
       if (!response.ok) {
         const message =
@@ -686,7 +759,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     } finally {
       setIsAnalyzingEmotions(false);
     }
-  }, [user, script, voiceMode, language, fetchWithGoogleAuth]);
+  }, [user, script, voiceMode, language, fetchWithGoogleAuth, syncDemoAndPromptFromPayload]);
 
   const autoTagScriptEmotions = useCallback(async (): Promise<boolean> => {
     if (!user) {
@@ -704,22 +777,28 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     setError(null);
 
     try {
-      const response = await fetchWithGoogleAuth('/api/emotions/tag-script', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+      const response = await fetchWithGoogleAuth(
+        '/api/emotions/tag-script',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            script: trimmed,
+            language,
+            voiceMode,
+          }),
         },
-        body: JSON.stringify({
-          script: trimmed,
-          language,
-          voiceMode,
-        }),
-      });
+        24000
+      );
 
       const contentType = response.headers.get('content-type') || '';
       const payload = contentType.includes('application/json')
         ? await response.json()
         : { error: await response.text() };
+
+      syncDemoAndPromptFromPayload(payload);
 
       if (!response.ok) {
         const message =
@@ -746,7 +825,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     } finally {
       setIsTaggingScript(false);
     }
-  }, [user, script, language, voiceMode, fetchWithGoogleAuth]);
+  }, [user, script, language, voiceMode, fetchWithGoogleAuth, syncDemoAndPromptFromPayload]);
 
   const stripScriptEmotionTags = useCallback(() => {
     setScript((prev) => stripInlineEmotionTags(prev));
@@ -814,33 +893,39 @@ export function useGeminiTts(): UseGeminiTtsReturn {
             }
           : undefined;
 
-      const response = await fetchWithGoogleAuth('/api/tts', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+      const response = await fetchWithGoogleAuth(
+        '/api/tts',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            script: trimmed,
+            language,
+            tonePreset,
+            customTone: tonePreset === 'custom' ? customTone.trim() : undefined,
+            voiceMode,
+            speaker1Voice,
+            speaker2Voice: voiceMode === 'dual' ? speaker2Voice : undefined,
+            speaker1Label: 'Speaker 1',
+            speaker2Label: 'Speaker 2',
+            speaker1Design,
+            speaker2Design,
+            pitch: voiceParams.pitch,
+            stability: voiceParams.stability,
+            emotionBeats: tonePreset === 'auto' ? beatsForGeneration : undefined,
+          }),
         },
-        body: JSON.stringify({
-          script: trimmed,
-          language,
-          tonePreset,
-          customTone: tonePreset === 'custom' ? customTone.trim() : undefined,
-          voiceMode,
-          speaker1Voice,
-          speaker2Voice: voiceMode === 'dual' ? speaker2Voice : undefined,
-          speaker1Label: 'Speaker 1',
-          speaker2Label: 'Speaker 2',
-          speaker1Design,
-          speaker2Design,
-          pitch: voiceParams.pitch,
-          stability: voiceParams.stability,
-          emotionBeats: tonePreset === 'auto' ? beatsForGeneration : undefined,
-        }),
-      });
+        90000
+      );
 
       const contentType = response.headers.get('content-type') || '';
       const payload = contentType.includes('application/json')
         ? await response.json()
         : { error: await response.text() };
+
+      syncDemoAndPromptFromPayload(payload);
 
       if (!response.ok) {
         const message =
@@ -946,6 +1031,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     analyzeScriptEmotions,
     resolveSpeakerDisplayName,
     fetchWithGoogleAuth,
+    syncDemoAndPromptFromPayload,
     saveTakeMetadataToFirestore,
   ]);
 
@@ -1193,6 +1279,14 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     clearHistory,
     customApiKey,
     hasCustomApiKey: customApiKey.length > 0,
+    demoStatus,
+    requiresOwnApiKey: Boolean(
+      demoStatus &&
+        customApiKey.length === 0 &&
+        (!demoStatus.ownerDemoAvailable || demoStatus.demoRemainingSec <= 0)
+    ),
+    apiKeyPromptNonce,
+    refreshDemoStatus,
     saveCustomApiKey,
     clearCustomApiKey,
   };

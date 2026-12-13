@@ -109,6 +109,9 @@ export const TtsStudio: React.FC = () => {
     clearHistory,
     customApiKey,
     hasCustomApiKey,
+    demoStatus,
+    requiresOwnApiKey,
+    apiKeyPromptNonce,
     saveCustomApiKey,
     clearCustomApiKey,
   } = useGeminiTts();
@@ -134,6 +137,13 @@ export const TtsStudio: React.FC = () => {
   useEffect(() => {
     setApiKeyDraft(customApiKey);
   }, [customApiKey]);
+
+  useEffect(() => {
+    if (apiKeyPromptNonce <= 0) return;
+    setIsApiPopoverOpen(true);
+    setApiKeyFeedback(null);
+    window.setTimeout(() => apiInputRef.current?.focus(), 80);
+  }, [apiKeyPromptNonce]);
 
   useEffect(() => {
     if (!isApiPopoverOpen) return;
@@ -177,7 +187,7 @@ export const TtsStudio: React.FC = () => {
     const trimmed = apiKeyDraft.trim();
     if (!trimmed) {
       clearCustomApiKey();
-      setApiKeyFeedback({ type: 'ok', text: 'Switched back to default studio API.' });
+      setApiKeyFeedback({ type: 'ok', text: 'Key removed (free demo mode).' });
       window.setTimeout(() => {
         setIsApiPopoverOpen(false);
         setApiKeyFeedback(null);
@@ -192,7 +202,7 @@ export const TtsStudio: React.FC = () => {
       return;
     }
     saveCustomApiKey(trimmed);
-    setApiKeyFeedback({ type: 'ok', text: 'Custom Gemini API key saved & active!' });
+    setApiKeyFeedback({ type: 'ok', text: 'Your Gemini API key is saved & active!' });
     window.setTimeout(() => {
       setIsApiPopoverOpen(false);
       setApiKeyFeedback(null);
@@ -202,7 +212,7 @@ export const TtsStudio: React.FC = () => {
   const handleClearCustomApiKey = () => {
     clearCustomApiKey();
     setApiKeyDraft('');
-    setApiKeyFeedback({ type: 'ok', text: 'Custom key removed. Using default API.' });
+    setApiKeyFeedback({ type: 'ok', text: 'Key removed.' });
   };
 
   const handlePasteApiKey = async () => {
@@ -230,6 +240,22 @@ export const TtsStudio: React.FC = () => {
     const estSeconds = words > 0 ? Math.max(2, Math.round((words / 145) * 60)) : 0;
     return { chars, words, estSeconds, tagCount: inlineTags.length };
   }, [script]);
+
+  const formatDemoCountdown = (rawSec: number): string => {
+    const total = Math.max(0, Math.round(rawSec));
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    if (mins > 0 && secs > 0) return `${mins}m ${secs}s`;
+    if (mins > 0) return `${mins}m`;
+    return `${secs}s`;
+  };
+
+  const openApiKeyModal = () => {
+    setApiKeyDraft(customApiKey);
+    setApiKeyFeedback(null);
+    setIsApiPopoverOpen(true);
+    window.setTimeout(() => apiInputRef.current?.focus(), 60);
+  };
 
   const showTransientNotice = (msg: string) => {
     setPasteNotice(msg);
@@ -414,8 +440,10 @@ export const TtsStudio: React.FC = () => {
                     }`}
                     title={
                       hasCustomApiKey
-                        ? `${user.displayName || user.email} — Custom Gemini API Key Active (Click to edit)`
-                        : `${user.displayName || user.email} — Click to add Custom Gemini API Key`
+                        ? `${user.displayName || user.email} — Your Gemini API Key Active (Unlimited)`
+                        : requiresOwnApiKey
+                          ? `${user.displayName || user.email} — 2m Free Demo Finished (Add Your API Key)`
+                          : `${user.displayName || user.email} — Free Demo (${formatDemoCountdown(demoStatus?.demoRemainingSec ?? 120)} left) · Click to add your own API key`
                     }
                   >
                     <span className="relative shrink-0 inline-flex">
@@ -443,7 +471,11 @@ export const TtsStudio: React.FC = () => {
                     </span>
                     <KeyRound
                       className={`w-3 h-3 shrink-0 ${
-                        hasCustomApiKey ? 'text-emerald-400' : 'text-[#64748B]'
+                        hasCustomApiKey
+                          ? 'text-emerald-400'
+                          : requiresOwnApiKey
+                            ? 'text-rose-400'
+                            : 'text-amber-400'
                       }`}
                     />
                   </button>
@@ -452,22 +484,28 @@ export const TtsStudio: React.FC = () => {
                     <div
                       role="dialog"
                       aria-label="Custom Gemini API Key settings"
-                      className="fixed sm:absolute right-3 sm:right-0 top-14 sm:top-[calc(100%+8px)] w-[min(92vw,340px)] rounded-xl bg-[#13161D] border border-[#2B3345] shadow-2xl p-3.5 z-50 space-y-3"
+                      className="fixed sm:absolute right-3 sm:right-0 top-14 sm:top-[calc(100%+8px)] w-[min(92vw,348px)] rounded-xl bg-[#13161D] border border-[#2B3345] shadow-2xl p-3.5 z-50 space-y-3"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <KeyRound className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                           <span className="text-xs font-semibold text-[#F3F5F8] truncate">
-                            Custom Gemini API Key
+                            Your Gemini API Key
                           </span>
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
                               hasCustomApiKey
                                 ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                                : 'bg-[#1A1E28] text-[#94A3B8] border border-[#262C3A]'
+                                : requiresOwnApiKey
+                                  ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
                             }`}
                           >
-                            {hasCustomApiKey ? 'Active' : 'Default'}
+                            {hasCustomApiKey
+                              ? 'Your Key · Unlimited'
+                              : demoStatus && demoStatus.demoRemainingSec > 0
+                                ? `Demo: ${formatDemoCountdown(demoStatus.demoRemainingSec)} left`
+                                : 'Key Required'}
                           </span>
                         </div>
                         <button
@@ -484,8 +522,11 @@ export const TtsStudio: React.FC = () => {
                       </div>
 
                       <p className="text-[11px] text-[#94A3B8] leading-relaxed">
-                        Quota limit reached? Create a free Gemini API key and paste it below to
-                        continue generating immediately.{' '}
+                        {hasCustomApiKey
+                          ? 'Your own Gemini API key is active for unlimited voiceovers of any length.'
+                          : demoStatus && demoStatus.demoRemainingSec > 0
+                            ? `You have ${formatDemoCountdown(demoStatus.demoRemainingSec)} left in your 2-minute free demo. Paste your own free Gemini API key below for unlimited voiceovers.`
+                            : 'Your 2-minute free demo is complete. Create a free Gemini API key and paste it below for unlimited voiceovers.'}{' '}
                         <a
                           href="https://aistudio.google.com/apikey"
                           target="_blank"
@@ -565,7 +606,7 @@ export const TtsStudio: React.FC = () => {
                             onClick={handleClearCustomApiKey}
                             className="min-h-[34px] px-2.5 rounded-lg bg-[#1A1E28] hover:bg-[#232938] border border-[#2B3345] text-xs font-medium text-[#CBD5E1] transition-colors"
                           >
-                            Use Default
+                            Remove Key
                           </button>
                         ) : (
                           <span className="text-[10px] text-[#64748B]">Saved on this device</span>
@@ -1509,13 +1550,25 @@ export const TtsStudio: React.FC = () => {
                   className="mt-3.5 rounded-xl bg-red-950/40 border border-red-500/40 p-3.5 flex items-start gap-2.5"
                 >
                   <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-red-300">
-                      Voice Generation Error
-                    </p>
-                    <p className="mt-0.5 text-xs text-red-200/90 leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                      {error}
-                    </p>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div>
+                      <p className="text-xs font-semibold text-red-300">
+                        Voice Generation Notice
+                      </p>
+                      <p className="mt-0.5 text-xs text-red-200/90 leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                        {error}
+                      </p>
+                    </div>
+                    {!hasCustomApiKey && (
+                      <button
+                        type="button"
+                        onClick={openApiKeyModal}
+                        className="min-h-[34px] px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0B0D11] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span>Add Your Free Gemini API Key</span>
+                      </button>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -1528,8 +1581,58 @@ export const TtsStudio: React.FC = () => {
                 </div>
               )}
 
+              {/* API Key & Free 2-Minute Demo Allowance Bar */}
+              <div className="mt-3.5 rounded-xl bg-[#0D1016] border border-[#222836] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <KeyRound
+                    className={`w-4 h-4 shrink-0 ${
+                      hasCustomApiKey
+                        ? 'text-emerald-400'
+                        : requiresOwnApiKey
+                          ? 'text-rose-400'
+                          : 'text-amber-400'
+                    }`}
+                  />
+                  <span className="text-xs text-[#CBD5E1] leading-snug">
+                    {hasCustomApiKey ? (
+                      <>
+                        <span className="font-semibold text-emerald-300">Your Gemini API Key</span>{' '}
+                        active · Unlimited voice length
+                      </>
+                    ) : requiresOwnApiKey ? (
+                      <>
+                        <span className="font-semibold text-rose-300">Free 2m demo finished</span> ·
+                        Add your own free Gemini API key to continue
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-semibold text-amber-300">
+                          Free Demo: {formatDemoCountdown(demoStatus?.demoRemainingSec ?? 120)} left
+                        </span>{' '}
+                        of 2m · Use your own key for unlimited voiceovers
+                      </>
+                    )}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={openApiKeyModal}
+                  className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                    hasCustomApiKey
+                      ? 'bg-[#1A1E28] hover:bg-[#232938] border border-[#2B3345] text-[#CBD5E1]'
+                      : requiresOwnApiKey
+                        ? 'bg-amber-500 hover:bg-amber-400 text-[#0B0D11]'
+                        : 'bg-[#1A1E28] hover:bg-[#232938] border border-amber-500/45 text-amber-300'
+                  }`}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>{hasCustomApiKey ? 'Change Key' : 'Add Your API Key'}</span>
+                </button>
+              </div>
+
               {/* Primary Generate Voice Action CTA */}
-              <div className="mt-4">
+              <div className="mt-3">
                 <button
                   type="submit"
                   disabled={

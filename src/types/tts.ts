@@ -43,15 +43,25 @@ export interface VocalReactionOption {
   tag: string;
 }
 
+export interface DemoStatus {
+  demoLimitSec: number;
+  demoUsedSec: number;
+  demoRemainingSec: number;
+  ownerDemoAvailable: boolean;
+  hasCustomKey: boolean;
+}
+
 export interface AnalyzeEmotionsResponse {
   beats: EmotionBeat[];
   model: string;
+  demoStatus?: DemoStatus;
 }
 
 export interface TagScriptResponse {
   taggedScript: string;
   tagsCount: number;
   model: string;
+  demoStatus?: DemoStatus;
 }
 
 export interface InlineAudioTagOption {
@@ -201,6 +211,8 @@ export interface GenerateTtsResponse {
   audioBase64: string;
   mimeType: string;
   model: string;
+  actualDurationSec?: number;
+  demoStatus?: DemoStatus;
 }
 
 export interface VoiceClip {

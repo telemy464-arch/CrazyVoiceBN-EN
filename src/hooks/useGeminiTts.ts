@@ -45,13 +45,49 @@ import {
 import {
   buildSrtCuesFromAudio,
   buildSrtFilename,
+  buildTimestampJsonData,
+  buildTimestampJsonFilename,
   parseSrtText,
   serializeSrt,
+  serializeTimestampJson,
   stripInlineEmotionTags,
 } from '../utils/srtGenerator';
 
 const CLONED_VOICES_STORAGE_KEY = 'voiceover_studio_cloned_voices_v1';
 const CUSTOM_API_KEY_STORAGE_PREFIX = 'voiceover_custom_gemini_key_v1';
+
+function sanitizeApiKey(raw: string): string {
+  return raw.replace(/\s+/g, '').replace(/[^\x21-\x7E]/g, '');
+}
+
+async function parseResponsePayload(response: Response): Promise<Record<string, unknown>> {
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const rawText = await response.text().catch(() => '');
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return {};
+  }
+  if (
+    contentType.includes('application/json') ||
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[')
+  ) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {
+        error: `Server returned an invalid response (status ${response.status}). Please try again.`,
+      };
+    }
+  }
+  if (contentType.includes('text/html') || /^<!doctype html|^<html/i.test(trimmed)) {
+    return {
+      error: `The voice server returned an unexpected gateway response (status ${response.status}). Please try again in a moment.`,
+    };
+  }
+  return { error: trimmed.slice(0, 400) };
+}
 
 function getCustomApiKeyStorageKey(uid?: string | null): string {
   return uid ? `${CUSTOM_API_KEY_STORAGE_PREFIX}_${uid}` : CUSTOM_API_KEY_STORAGE_PREFIX;
@@ -61,7 +97,7 @@ function readStoredCustomApiKey(uid?: string | null): string {
   if (typeof window === 'undefined') return '';
   try {
     const val = window.localStorage.getItem(getCustomApiKeyStorageKey(uid));
-    return typeof val === 'string' ? val.trim() : '';
+    return typeof val === 'string' ? sanitizeApiKey(val) : '';
   } catch {
     return '';
   }
@@ -71,9 +107,9 @@ function persistCustomApiKey(uid: string | null | undefined, apiKey: string): vo
   if (typeof window === 'undefined') return;
   try {
     const storageKey = getCustomApiKeyStorageKey(uid);
-    const trimmed = apiKey.trim();
-    if (trimmed) {
-      window.localStorage.setItem(storageKey, trimmed);
+    const cleaned = sanitizeApiKey(apiKey);
+    if (cleaned) {
+      window.localStorage.setItem(storageKey, cleaned);
     } else {
       window.localStorage.removeItem(storageKey);
     }
@@ -142,6 +178,7 @@ export interface UseGeminiTtsReturn {
   downloadClipWav: (clipId: string) => void;
   downloadClipMp3: (clipId: string) => Promise<void>;
   downloadClipSrt: (clipId: string) => void;
+  downloadClipTimestampJson: (clipId: string) => void;
   regenerateClipSrt: (clipId: string, nextSettings?: SrtSettings) => Promise<void>;
   updateClipCues: (clipId: string, nextCues: SrtCue[]) => void;
   updateClipSrtText: (clipId: string, nextRawSrt: string) => void;
@@ -239,6 +276,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const takeCounterRef = useRef<number>(0);
   const createdUrlsRef = useRef<Set<string>>(new Set());
   const prevUidRef = useRef<string | null>(user?.uid ?? null);
+  const lastEmotionErrorRef = useRef<{ message: string; status?: number; code?: string } | null>(
+    null
+  );
 
   useEffect(() => {
     const urls = createdUrlsRef.current;
@@ -272,7 +312,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
 
   const saveCustomApiKey = useCallback(
     (nextKey: string) => {
-      const cleaned = nextKey.trim();
+      const cleaned = sanitizeApiKey(nextKey);
       persistCustomApiKey(user?.uid, cleaned);
       setCustomApiKeyState(cleaned);
       setError(null);
@@ -624,10 +664,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
           45000
         );
 
-        const contentType = response.headers.get('content-type') || '';
-        const payload = contentType.includes('application/json')
-          ? await response.json()
-          : { error: await response.text() };
+        const payload = await parseResponsePayload(response);
 
         syncDemoAndPromptFromPayload(payload);
 
@@ -689,16 +726,20 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   );
 
   const analyzeScriptEmotions = useCallback(async (): Promise<EmotionBeat[] | null> => {
+    lastEmotionErrorRef.current = null;
+
     if (!user) {
-      setEmotionAnalysisError(
-        'Please sign in with your Gmail / Google account before analyzing emotions.'
-      );
+      const msg = 'Please sign in with your Gmail / Google account before analyzing emotions.';
+      lastEmotionErrorRef.current = { message: msg, status: 401 };
+      setEmotionAnalysisError(msg);
       return null;
     }
 
     const trimmed = script.trim();
     if (!trimmed) {
-      setEmotionAnalysisError('Enter or paste a script before analyzing emotions.');
+      const msg = 'Enter or paste a script before analyzing emotions.';
+      lastEmotionErrorRef.current = { message: msg, status: 400 };
+      setEmotionAnalysisError(msg);
       return null;
     }
 
@@ -725,22 +766,24 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         28000
       );
 
-      const contentType = response.headers.get('content-type') || '';
-      const payload = contentType.includes('application/json')
-        ? await response.json()
-        : { error: await response.text() };
+      const payload = await parseResponsePayload(response);
 
       syncDemoAndPromptFromPayload(payload);
 
       if (!response.ok) {
         const message =
-          typeof payload?.error === 'string' && payload.error.trim().length > 0
+          typeof payload.error === 'string' && payload.error.trim().length > 0
             ? payload.error
             : `Emotion detection failed with status ${response.status}.`;
+        lastEmotionErrorRef.current = {
+          message,
+          status: response.status,
+          code: typeof payload.code === 'string' ? payload.code : undefined,
+        };
         throw new Error(message);
       }
 
-      const data = payload as AnalyzeEmotionsResponse;
+      const data = payload as unknown as AnalyzeEmotionsResponse;
       const beats = Array.isArray(data.beats) ? data.beats : [];
       if (beats.length === 0) {
         throw new Error('Could not detect any spoken lines in your script.');
@@ -754,6 +797,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         err instanceof Error
           ? err.message
           : 'Unexpected error while analyzing script emotions.';
+      if (!lastEmotionErrorRef.current) {
+        lastEmotionErrorRef.current = { message };
+      }
       setEmotionAnalysisError(message);
       return null;
     } finally {
@@ -793,22 +839,19 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         24000
       );
 
-      const contentType = response.headers.get('content-type') || '';
-      const payload = contentType.includes('application/json')
-        ? await response.json()
-        : { error: await response.text() };
+      const payload = await parseResponsePayload(response);
 
       syncDemoAndPromptFromPayload(payload);
 
       if (!response.ok) {
         const message =
-          typeof payload?.error === 'string' && payload.error.trim().length > 0
+          typeof payload.error === 'string' && payload.error.trim().length > 0
             ? payload.error
             : `Auto-emotion tagging failed with status ${response.status}.`;
         throw new Error(message);
       }
 
-      const data = payload as TagScriptResponse;
+      const data = payload as unknown as TagScriptResponse;
       if (!data.taggedScript || !data.taggedScript.trim()) {
         throw new Error('Could not generate emotion tags for this script.');
       }
@@ -860,12 +903,29 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       if (emotionBeats.length === 0 || analyzedSignature !== signature) {
         const detected = await analyzeScriptEmotions();
         if (!detected || detected.length === 0) {
-          setError(
-            'Could not auto-detect emotions for this script. Check the Emotion Director notice above and try again.'
+          const errInfo = lastEmotionErrorRef.current;
+          const isBlockingAuthOrQuota = Boolean(
+            errInfo &&
+              (errInfo.status === 401 ||
+                errInfo.status === 402 ||
+                errInfo.status === 403 ||
+                errInfo.status === 429 ||
+                errInfo.code === 'API_KEY_REQUIRED' ||
+                errInfo.code === 'API_KEY_INVALID' ||
+                (errInfo.status === 400 && /api key/i.test(errInfo.message)))
           );
-          return;
+          if (isBlockingAuthOrQuota && errInfo) {
+            setError(errInfo.message);
+            return;
+          }
+          // Transient emotion-analysis hiccup: proceed smoothly with dynamic auto-tone direction
+          console.warn(
+            'Auto-emotion analysis skipped; generating directly with auto tone:',
+            errInfo?.message
+          );
+        } else {
+          beatsForGeneration = detected;
         }
-        beatsForGeneration = detected;
       } else {
         beatsForGeneration = emotionBeats;
       }
@@ -917,30 +977,27 @@ export function useGeminiTts(): UseGeminiTtsReturn {
             emotionBeats: tonePreset === 'auto' ? beatsForGeneration : undefined,
           }),
         },
-        90000
+        130000
       );
 
-      const contentType = response.headers.get('content-type') || '';
-      const payload = contentType.includes('application/json')
-        ? await response.json()
-        : { error: await response.text() };
+      const payload = await parseResponsePayload(response);
 
       syncDemoAndPromptFromPayload(payload);
 
       if (!response.ok) {
         const message =
-          typeof payload?.error === 'string' && payload.error.trim().length > 0
+          typeof payload.error === 'string' && payload.error.trim().length > 0
             ? payload.error
             : `Voice generation failed with status ${response.status}.`;
         throw new Error(message);
       }
 
-      const data = payload as GenerateTtsResponse;
+      const data = payload as unknown as GenerateTtsResponse;
       if (!data.audioBase64) {
         throw new Error('The voice server returned an empty audio response. Please try again.');
       }
 
-      const { wavBlob, wavBuffer } = base64ToWavAudio(data.audioBase64);
+      const { wavBlob, wavBuffer } = base64ToWavAudio(data.audioBase64, data.mimeType);
       const { peaks, durationSec } = extractWaveformAndDuration(wavBuffer, 68);
       const { pcmSamples, sampleRate } = parseWavBuffer(wavBuffer);
       const wavUrl = URL.createObjectURL(wavBlob);
@@ -1102,6 +1159,37 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         srtBlob,
         buildSrtFilename(target.takeNumber, target.language)
       );
+    },
+    [history]
+  );
+
+  const downloadClipTimestampJson = useCallback(
+    (clipId: string) => {
+      const target = history.find((item) => item.id === clipId);
+      if (!target) return;
+      const effectiveCues =
+        target.srtCues.length > 0
+          ? target.srtCues
+          : target.srtText.trim().length > 0
+            ? parseSrtText(target.srtText)
+            : [];
+      if (effectiveCues.length === 0) return;
+
+      const jsonText = serializeTimestampJson(
+        buildTimestampJsonData({
+          takeNumber: target.takeNumber,
+          language: target.language,
+          voiceMode: target.voiceMode,
+          speakersSummary: target.speakersSummary,
+          durationSec: target.durationSec,
+          script: target.script,
+          srtCues: effectiveCues,
+        })
+      );
+      const jsonBlob = new Blob([jsonText], {
+        type: 'application/json;charset=utf-8',
+      });
+      triggerFileDownload(jsonBlob, buildTimestampJsonFilename());
     },
     [history]
   );
@@ -1272,6 +1360,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     downloadClipWav,
     downloadClipMp3,
     downloadClipSrt,
+    downloadClipTimestampJson,
     regenerateClipSrt,
     updateClipCues,
     updateClipSrtText,

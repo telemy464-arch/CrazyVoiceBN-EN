@@ -1,14 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Captions,
   Check,
   Copy,
   Download,
+  FileJson,
   Play,
   RefreshCw,
 } from 'lucide-react';
 import type { SrtCue, SrtSettings, VoiceClip } from '../types/tts';
-import { formatSrtTimestamp } from '../utils/srtGenerator';
+import {
+  buildTimestampJsonData,
+  formatSrtTimestamp,
+  serializeTimestampJson,
+} from '../utils/srtGenerator';
 
 interface SrtStudioPanelProps {
   clip: VoiceClip | null;
@@ -19,6 +24,7 @@ interface SrtStudioPanelProps {
   onUpdateCues: (clipId: string, nextCues: SrtCue[]) => void;
   onUpdateRawSrt: (clipId: string, nextRawSrt: string) => void;
   onDownloadSrt: (clipId: string) => void;
+  onDownloadTimestampJson: (clipId: string) => void;
   onSeekTo: (timeSec: number) => void;
 }
 
@@ -31,9 +37,10 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
   onUpdateCues,
   onUpdateRawSrt,
   onDownloadSrt,
+  onDownloadTimestampJson,
   onSeekTo,
 }) => {
-  const [viewMode, setViewMode] = useState<'cues' | 'raw'>('cues');
+  const [viewMode, setViewMode] = useState<'cues' | 'raw' | 'json'>('cues');
   const [copied, setCopied] = useState<boolean>(false);
   const [localWordsPerLine, setLocalWordsPerLine] = useState<number>(
     globalSrtSettings.wordsPerLine
@@ -52,14 +59,31 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
     }
   }, [clip?.id, clip?.srtSettings.wordsPerLine, clip?.srtSettings.linesPerCue, globalSrtSettings.wordsPerLine, globalSrtSettings.linesPerCue]);
 
+  const timestampJsonText = useMemo(() => {
+    if (!clip || clip.srtCues.length === 0) return '';
+    return serializeTimestampJson(
+      buildTimestampJsonData({
+        takeNumber: clip.takeNumber,
+        language: clip.language,
+        voiceMode: clip.voiceMode,
+        speakersSummary: clip.speakersSummary,
+        durationSec: clip.durationSec,
+        script: clip.script,
+        srtCues: clip.srtCues,
+      })
+    );
+  }, [clip]);
+
   const handleCopySrt = async () => {
-    if (!clip || !clip.srtText.trim()) return;
+    if (!clip) return;
+    const textToCopy = viewMode === 'json' ? timestampJsonText : clip.srtText;
+    if (!textToCopy.trim()) return;
     try {
-      await navigator.clipboard.writeText(clip.srtText);
+      await navigator.clipboard.writeText(textToCopy);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      setViewMode('raw');
+      setViewMode(viewMode === 'json' ? 'json' : 'raw');
     }
   };
 
@@ -115,7 +139,7 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             disabled={!hasCues}
@@ -143,6 +167,17 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
           >
             <Download className="w-3.5 h-3.5" />
             <span>.SRT</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!hasCues}
+            onClick={() => onDownloadTimestampJson(clip.id)}
+            title="Download synced timestamp.json file"
+            className="min-h-[36px] px-2.5 rounded-lg bg-[#1A1E28] hover:bg-[#232938] disabled:opacity-40 border border-amber-500/45 text-amber-300 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+          >
+            <FileJson className="w-3.5 h-3.5 shrink-0" />
+            <span>timestamp.json</span>
           </button>
         </div>
       </div>
@@ -229,6 +264,19 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
             >
               Raw .SRT
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'json'}
+              onClick={() => setViewMode('json')}
+              className={`min-h-[32px] px-2.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'json'
+                  ? 'bg-[#1E2432] text-amber-400'
+                  : 'text-[#94A3B8] hover:text-[#F3F5F8]'
+              }`}
+            >
+              JSON
+            </button>
           </div>
         )}
       </div>
@@ -289,12 +337,23 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
             );
           })}
         </ul>
-      ) : (
+      ) : viewMode === 'raw' ? (
         <div className="p-4 sm:p-5">
           <textarea
             aria-label="Raw SRT subtitle file editor"
             value={clip.srtText}
             onChange={(e) => onUpdateRawSrt(clip.id, e.target.value)}
+            rows={12}
+            spellCheck={false}
+            className="w-full min-h-[240px] p-3.5 rounded-xl bg-[#0D1016] border border-[#262C3A] focus:border-amber-500 font-mono text-xs leading-relaxed text-[#E2E8F0] resize-y focus:outline-none transition-colors"
+          />
+        </div>
+      ) : (
+        <div className="p-4 sm:p-5">
+          <textarea
+            aria-label="timestamp.json preview"
+            value={timestampJsonText}
+            readOnly
             rows={12}
             spellCheck={false}
             className="w-full min-h-[240px] p-3.5 rounded-xl bg-[#0D1016] border border-[#262C3A] focus:border-amber-500 font-mono text-xs leading-relaxed text-[#E2E8F0] resize-y focus:outline-none transition-colors"

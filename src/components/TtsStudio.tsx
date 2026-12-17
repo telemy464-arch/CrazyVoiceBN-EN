@@ -102,6 +102,7 @@ export const TtsStudio: React.FC = () => {
     downloadClipWav,
     downloadClipMp3,
     downloadClipSrt,
+    downloadClipTimestampJson,
     regenerateClipSrt,
     updateClipCues,
     updateClipSrtText,
@@ -184,9 +185,10 @@ export const TtsStudio: React.FC = () => {
   };
 
   const handleSaveCustomApiKey = () => {
-    const trimmed = apiKeyDraft.trim();
+    const trimmed = apiKeyDraft.replace(/\s+/g, '').replace(/[^\x21-\x7E]/g, '');
     if (!trimmed) {
       clearCustomApiKey();
+      setApiKeyDraft('');
       setApiKeyFeedback({ type: 'ok', text: 'Key removed (free demo mode).' });
       window.setTimeout(() => {
         setIsApiPopoverOpen(false);
@@ -194,13 +196,14 @@ export const TtsStudio: React.FC = () => {
       }, 900);
       return;
     }
-    if (trimmed.length < 20 || /\s/.test(trimmed)) {
+    if (trimmed.length < 20) {
       setApiKeyFeedback({
         type: 'err',
         text: 'Please paste a valid Gemini API key (starts with AIza...).',
       });
       return;
     }
+    setApiKeyDraft(trimmed);
     saveCustomApiKey(trimmed);
     setApiKeyFeedback({ type: 'ok', text: 'Your Gemini API key is saved & active!' });
     window.setTimeout(() => {
@@ -1179,7 +1182,7 @@ export const TtsStudio: React.FC = () => {
                   <div className="flex items-center gap-2 min-w-0">
                     <Captions className="w-4 h-4 text-amber-400 shrink-0" />
                     <span className="text-xs font-semibold text-[#94A3B8]">
-                      Subtitle (.SRT) Output
+                      Subtitle (.SRT &amp; timestamp.json) Output
                     </span>
                   </div>
 
@@ -1513,7 +1516,7 @@ export const TtsStudio: React.FC = () => {
 
                 <span className="text-[11px] text-[#94A3B8] leading-snug">
                   {scriptStats.tagCount > 0
-                    ? `${scriptStats.tagCount} emotion ${scriptStats.tagCount === 1 ? 'tag' : 'tags'} active · Performed silently (clean .SRT)`
+                    ? `${scriptStats.tagCount} emotion ${scriptStats.tagCount === 1 ? 'tag' : 'tags'} active · Performed silently (clean .SRT & JSON)`
                     : 'Auto-inserts [angry], [laugh], [whisper], [sad] tags — never spoken aloud'}
                 </span>
               </div>
@@ -1559,7 +1562,7 @@ export const TtsStudio: React.FC = () => {
                         {error}
                       </p>
                     </div>
-                    {!hasCustomApiKey && (
+                    {!hasCustomApiKey ? (
                       <button
                         type="button"
                         onClick={openApiKeyModal}
@@ -1568,7 +1571,16 @@ export const TtsStudio: React.FC = () => {
                         <KeyRound className="w-3.5 h-3.5" />
                         <span>Add Your Free Gemini API Key</span>
                       </button>
-                    )}
+                    ) : /api key|quota|permission/i.test(error) ? (
+                      <button
+                        type="button"
+                        onClick={openApiKeyModal}
+                        className="min-h-[34px] px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0B0D11] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span>Update / Remove API Key</span>
+                      </button>
+                    ) : null}
                   </div>
                   <button
                     type="button"
@@ -1684,6 +1696,7 @@ export const TtsStudio: React.FC = () => {
               onDownloadMp3={downloadClipMp3}
               onDownloadWav={downloadClipWav}
               onDownloadSrt={downloadClipSrt}
+              onDownloadTimestampJson={downloadClipTimestampJson}
               onPlayingStateChange={setIsActiveClipPlaying}
               onTimeUpdate={setPlaybackTimeSec}
             />
@@ -1697,6 +1710,7 @@ export const TtsStudio: React.FC = () => {
               onUpdateCues={updateClipCues}
               onUpdateRawSrt={updateClipSrtText}
               onDownloadSrt={downloadClipSrt}
+              onDownloadTimestampJson={downloadClipTimestampJson}
               onSeekTo={(timeSec) =>
                 setSeekRequest((prev) => ({
                   timeSec,
@@ -1714,6 +1728,7 @@ export const TtsStudio: React.FC = () => {
               onDownloadMp3={downloadClipMp3}
               onDownloadWav={downloadClipWav}
               onDownloadSrt={downloadClipSrt}
+              onDownloadTimestampJson={downloadClipTimestampJson}
               onRemoveClip={removeClip}
               onClearHistory={clearHistory}
             />

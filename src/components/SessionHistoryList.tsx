@@ -1,5 +1,5 @@
 import React from 'react';
-import { Captions, Download, History, Loader2, Play, Trash2, Volume2 } from 'lucide-react';
+import { Captions, Download, FileJson, History, Loader2, Play, Trash2, Volume2 } from 'lucide-react';
 import type { VoiceClip } from '../types/tts';
 import { formatClockTime, formatTimecode } from '../utils/audioExport';
 
@@ -12,6 +12,7 @@ interface SessionHistoryListProps {
   onDownloadMp3: (clipId: string) => void;
   onDownloadWav: (clipId: string) => void;
   onDownloadSrt: (clipId: string) => void;
+  onDownloadTimestampJson: (clipId: string) => void;
   onRemoveClip: (clipId: string) => void;
   onClearHistory: () => void;
 }
@@ -25,6 +26,7 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
   onDownloadMp3,
   onDownloadWav,
   onDownloadSrt,
+  onDownloadTimestampJson,
   onRemoveClip,
   onClearHistory,
 }) => {
@@ -61,7 +63,7 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
           <p className="text-sm font-medium text-[#CBD5E1]">No takes recorded yet</p>
           <p className="mt-1 text-xs text-[#64748B] max-w-xs mx-auto leading-relaxed">
             Every voiceover you generate appears here automatically so you can replay or download
-            each clip as MP3 or WAV.
+            each clip as MP3, WAV, SRT, or timestamp.json.
           </p>
         </div>
       ) : (
@@ -197,6 +199,18 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
                         >
                           <Captions className="w-3.5 h-3.5 text-amber-400" />
                           <span>.SRT</span>
+                        </button>
+                      )}
+
+                      {(clip.srtCues.length > 0 || clip.srtText.trim().length > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => onDownloadTimestampJson(clip.id)}
+                          title="Download synced timestamp.json file"
+                          className="min-h-[38px] px-3 rounded-lg bg-[#0D1016] hover:bg-[#222836] active:scale-[0.98] border border-[#262C3A] text-xs font-medium text-[#CBD5E1] inline-flex items-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+                        >
+                          <FileJson className="w-3.5 h-3.5 text-amber-400" />
+                          <span>timestamp.json</span>
                         </button>
                       )}
                     </div>

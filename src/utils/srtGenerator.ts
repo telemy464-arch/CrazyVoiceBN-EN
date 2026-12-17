@@ -1,4 +1,13 @@
-import type { LanguageId, SrtCue, SrtSettings, VoiceMode } from '../types/tts';
+import type {
+  FlatTimestampWord,
+  LanguageId,
+  SrtCue,
+  SrtSettings,
+  TimestampJsonPayload,
+  TimestampSegment,
+  TimestampWord,
+  VoiceMode,
+} from '../types/tts';
 
 const SPEAKER_PREFIX_REGEX =
   /^(?:speaker\s*[12]|s[12]|host|guest|co-host|বক্তা\s*[১২12])\s*[:\-–]\s*/i;
@@ -346,4 +355,110 @@ export function parseSrtText(rawSrt: string): SrtCue[] {
 export function buildSrtFilename(takeNumber: number, language: LanguageId): string {
   const padded = String(takeNumber).padStart(2, '0');
   return `voiceover-take-${padded}-${language}.srt`;
+}
+
+function roundSec3(value: number): number {
+  if (!Number.isFinite(value) || value < 0) return 0;
+  return Math.round(value * 1000) / 1000;
+}
+
+export function buildTimestampJsonData(clip: {
+  takeNumber: number;
+  language: LanguageId;
+  voiceMode: VoiceMode;
+  speakersSummary: string;
+  durationSec: number;
+  script: string;
+  srtCues: SrtCue[];
+}): TimestampJsonPayload {
+  const segments: TimestampSegment[] = [];
+  const flatWords: FlatTimestampWord[] = [];
+
+  for (let i = 0; i < clip.srtCues.length; i++) {
+    const cue = clip.srtCues[i];
+    const segmentIndex = i + 1;
+    const start = roundSec3(cue.startSec);
+    const end = roundSec3(Math.max(start + 0.05, cue.endSec));
+    const duration = roundSec3(Math.max(0.05, end - start));
+
+    const cleanLines = cue.lines
+      .map((line) => stripInlineEmotionTags(line))
+      .filter((line) => line.length > 0);
+    const text = cleanLines.join(' ').replace(/\s+/g, ' ').trim();
+    const rawWords = text ? text.split(/\s+/).filter(Boolean) : [];
+
+    const segmentWords: TimestampWord[] = [];
+    if (rawWords.length > 0) {
+      const weights = rawWords.map((word) => estimateTextWeight(word));
+      const totalWeight = weights.reduce((sum, w) => sum + w, 0) || rawWords.length;
+      let cursor = start;
+      let accWeight = 0;
+
+      for (let w = 0; w < rawWords.length; w++) {
+        accWeight += weights[w];
+        const isLast = w === rawWords.length - 1;
+        const wordStart = roundSec3(cursor);
+        const wordEnd = isLast
+          ? end
+          : roundSec3(
+              Math.min(end, Math.max(wordStart, start + (accWeight / totalWeight) * duration))
+            );
+
+        segmentWords.push({
+          word: rawWords[w],
+          start: wordStart,
+          end: wordEnd,
+        });
+        flatWords.push({
+          index: flatWords.length + 1,
+          segmentIndex,
+          word: rawWords[w],
+          start: wordStart,
+          end: wordEnd,
+        });
+        cursor = wordEnd;
+      }
+    }
+
+    segments.push({
+      index: segmentIndex,
+      start,
+      end,
+      duration,
+      startSrt: formatSrtTimestamp(start),
+      endSrt: formatSrtTimestamp(end),
+      text,
+      lines: cleanLines,
+      words: segmentWords,
+    });
+  }
+
+  const lastSegmentEnd = segments.length > 0 ? segments[segments.length - 1].end : 0;
+  const fullText =
+    segments
+      .map((seg) => seg.text)
+      .filter(Boolean)
+      .join(' ') || stripInlineEmotionTags(clip.script);
+
+  return {
+    file: 'timestamp.json',
+    takeNumber: clip.takeNumber,
+    language: clip.language,
+    voiceMode: clip.voiceMode,
+    speaker: clip.speakersSummary,
+    duration: roundSec3(Math.max(clip.durationSec || 0, lastSegmentEnd)),
+    cueCount: segments.length,
+    wordCount: flatWords.length,
+    text: fullText,
+    segments,
+    words: flatWords,
+  };
+}
+
+export function serializeTimestampJson(payload: TimestampJsonPayload): string {
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+export function buildTimestampJsonFilename(): string {
+  return 'timestamp.json';
 }

@@ -37,6 +37,7 @@ export const AutoUpdateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const checkInFlightRef = useRef<boolean>(false);
   const targetBuildIdRef = useRef<string | null>(null);
   const reloadTriggeredRef = useRef<boolean>(false);
+  const storageAvailableRef = useRef<boolean>(true);
 
   const isStudioBusy = busyKeys.length > 0;
 
@@ -92,6 +93,7 @@ export const AutoUpdateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, []);
 
   const checkForUpdates = useCallback(async (force = false) => {
+    if (import.meta.env.DEV) return;
     if (reloadTriggeredRef.current) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
 
@@ -131,7 +133,9 @@ export const AutoUpdateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       try {
         alreadyReloadedForBuild =
           window.sessionStorage.getItem(APPLIED_BUILD_STORAGE_KEY) === remoteBuildId;
+        storageAvailableRef.current = true;
       } catch {
+        storageAvailableRef.current = false;
         alreadyReloadedForBuild = false;
       }
 
@@ -147,9 +151,38 @@ export const AutoUpdateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, []);
 
   useEffect(() => {
+    if (import.meta.env.DEV) {
+      if ('serviceWorker' in navigator) {
+        void navigator.serviceWorker
+          .getRegistrations()
+          .then((registrations) =>
+            Promise.all(
+              registrations
+                .filter((reg) => {
+                  const scriptUrl =
+                    reg.active?.scriptURL ||
+                    reg.waiting?.scriptURL ||
+                    reg.installing?.scriptURL ||
+                    '';
+                  return scriptUrl.includes('dev-sw.js');
+                })
+                .map((reg) => reg.unregister())
+            )
+          )
+          .catch(() => {});
+      }
+      return;
+    }
+
+    const hadControllerOnMount =
+      'serviceWorker' in navigator && Boolean(navigator.serviceWorker.controller);
+
     try {
       const updateSW = registerSW({
         immediate: true,
+        onNeedReload() {
+          setUpdateAvailable(true);
+        },
         onNeedRefresh() {
           setUpdateAvailable(true);
         },
@@ -166,7 +199,7 @@ export const AutoUpdateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
 
     const handleControllerChange = () => {
-      if (!reloadTriggeredRef.current) {
+      if (hadControllerOnMount && !reloadTriggeredRef.current) {
         setUpdateAvailable(true);
       }
     };
@@ -211,7 +244,13 @@ export const AutoUpdateProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   // Automatically apply update as soon as device is online and studio is idle (not recording/generating)
   useEffect(() => {
-    if (!updateAvailable || isStudioBusy || reloadTriggeredRef.current) {
+    if (
+      import.meta.env.DEV ||
+      !updateAvailable ||
+      isStudioBusy ||
+      reloadTriggeredRef.current ||
+      !storageAvailableRef.current
+    ) {
       return;
     }
     if (typeof navigator !== 'undefined' && !navigator.onLine) {

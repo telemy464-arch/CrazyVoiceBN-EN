@@ -142,6 +142,43 @@ export interface SrtCue {
   lines: string[];
 }
 
+export interface TimestampWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
+export interface FlatTimestampWord extends TimestampWord {
+  index: number;
+  segmentIndex: number;
+}
+
+export interface TimestampSegment {
+  index: number;
+  start: number;
+  end: number;
+  duration: number;
+  startSrt: string;
+  endSrt: string;
+  text: string;
+  lines: string[];
+  words: TimestampWord[];
+}
+
+export interface TimestampJsonPayload {
+  file: 'timestamp.json';
+  takeNumber: number;
+  language: LanguageId;
+  voiceMode: VoiceMode;
+  speaker: string;
+  duration: number;
+  cueCount: number;
+  wordCount: number;
+  text: string;
+  segments: TimestampSegment[];
+  words: FlatTimestampWord[];
+}
+
 export interface VoiceParameters {
   pitch: number; // -10 to +10 (0 = Natural)
   stability: number; // 0 to 100 (65 = Balanced)

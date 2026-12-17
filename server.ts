@@ -4,7 +4,7 @@ import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth, type DecodedIdToken } from 'firebase-admin/auth';
 
@@ -577,17 +577,60 @@ function ensureApiAccessOrRespond(
   return { customKey: undefined, uid };
 }
 
+const SERVER_GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim() || '';
+
+const defaultStandardAi = SERVER_GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: SERVER_GEMINI_API_KEY,
+      httpOptions: {
+        timeout: 30000,
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
+// Dedicated v1beta client for Gemini 3.8 TTS and Voices APIs (SDK 3.x defaults to v1).
+const defaultAudioAi = SERVER_GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: SERVER_GEMINI_API_KEY,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        timeout: 110000,
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
 function getStandardGenAIClient(req?: Request): GoogleGenAI {
   const customKey = extractCustomApiKey(req);
-  const apiKey = customKey || process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  if (customKey) {
+    return new GoogleGenAI({
+      apiKey: customKey,
+      httpOptions: {
+        timeout: 30000,
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  if (defaultStandardAi) {
+    return defaultStandardAi;
+  }
+  const envKey = process.env.GEMINI_API_KEY?.trim();
+  if (!envKey) {
     throw new Error(
       'GEMINI_API_KEY is not configured. Click your profile name in the top bar to add your Custom Gemini API key, or verify Settings > Secrets.'
     );
   }
   return new GoogleGenAI({
-    apiKey,
+    apiKey: envKey,
     httpOptions: {
+      timeout: 30000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -597,16 +640,32 @@ function getStandardGenAIClient(req?: Request): GoogleGenAI {
 
 function getGenAIClient(req?: Request): GoogleGenAI {
   const customKey = extractCustomApiKey(req);
-  const apiKey = customKey || process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  if (customKey) {
+    return new GoogleGenAI({
+      apiKey: customKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        timeout: 110000,
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  if (defaultAudioAi) {
+    return defaultAudioAi;
+  }
+  const envKey = process.env.GEMINI_API_KEY?.trim();
+  if (!envKey) {
     throw new Error(
       'GEMINI_API_KEY is not configured. Click your profile name in the top bar to add your Custom Gemini API key, or verify Settings > Secrets.'
     );
   }
   return new GoogleGenAI({
-    apiKey,
+    apiKey: envKey,
     apiVersion: 'v1beta',
     httpOptions: {
+      timeout: 110000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -1288,19 +1347,466 @@ function buildSmartFallbackTaggedScript(cleanScript: string): string {
     .join('\n');
 }
 
+function unwrapSdkErrorText(err: unknown): {
+  statusCode?: number;
+  combined: string;
+  readableMessage: string;
+} {
+  if (typeof err === 'string') {
+    return { combined: err, readableMessage: err };
+  }
+  if (!err || typeof err !== 'object') {
+    return { combined: 'Voice generation failed.', readableMessage: 'Voice generation failed.' };
+  }
+
+  const record = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    body?: unknown;
+    message?: unknown;
+  };
+  const statusCode =
+    typeof record.status === 'number'
+      ? record.status
+      : typeof record.statusCode === 'number'
+        ? record.statusCode
+        : undefined;
+  const bodyStr = typeof record.body === 'string' ? record.body.trim() : '';
+  const msgStr = typeof record.message === 'string' ? record.message.trim() : '';
+
+  const parseJsonErrorMessage = (raw: string): string | null => {
+    if (!raw || (!raw.startsWith('{') && !raw.startsWith('['))) return null;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const first = Array.isArray(parsed) ? parsed[0] : parsed;
+      if (first && typeof first === 'object') {
+        const inner = (first as { error?: { message?: unknown } }).error;
+        if (inner && typeof inner.message === 'string' && inner.message.trim()) {
+          return inner.message.trim();
+        }
+        const directMsg = (first as { message?: unknown }).message;
+        if (typeof directMsg === 'string' && directMsg.trim()) {
+          return directMsg.trim();
+        }
+      }
+    } catch {
+      // Ignore non-JSON payloads
+    }
+    return null;
+  };
+
+  const readableMessage =
+    parseJsonErrorMessage(bodyStr) ||
+    parseJsonErrorMessage(msgStr) ||
+    (msgStr && !msgStr.includes('"httpMeta"') ? msgStr : '') ||
+    (bodyStr ? bodyStr.slice(0, 320) : '') ||
+    'Voice generation failed.';
+
+  const combined = `${statusCode ?? ''} ${bodyStr} ${msgStr}`.trim();
+  return { statusCode, combined, readableMessage };
+}
+
+function isInvalidApiKeyError(err: unknown): boolean {
+  const { combined } = unwrapSdkErrorText(err);
+  const lower = combined.toLowerCase();
+  return (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('api_key_service_blocked') ||
+    lower.includes('invalid custom gemini api key format')
+  );
+}
+
+function isQuotaError(err: unknown): boolean {
+  const { statusCode, combined } = unwrapSdkErrorText(err);
+  const lower = combined.toLowerCase();
+  return (
+    statusCode === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit')
+  );
+}
+
+function isMissingOrUnsupportedModelError(err: unknown): boolean {
+  if (isInvalidApiKeyError(err) || isQuotaError(err)) {
+    return false;
+  }
+  const { statusCode, combined } = unwrapSdkErrorText(err);
+  const lower = combined.toLowerCase();
+  return (
+    statusCode === 404 ||
+    statusCode === 400 ||
+    statusCode === 403 ||
+    lower.includes('not_found') ||
+    lower.includes('not found') ||
+    lower.includes('no longer available') ||
+    lower.includes('is not supported') ||
+    lower.includes('unknown name') ||
+    lower.includes('invalid_argument') ||
+    lower.includes('permission_denied')
+  );
+}
+
+function parseJsonFromModelText<T>(rawText: string | undefined, fallback: T): T {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) return fallback;
+  const cleaned = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const startObj = cleaned.indexOf('{');
+    const startArr = cleaned.indexOf('[');
+    const start =
+      startObj === -1
+        ? startArr
+        : startArr === -1
+          ? startObj
+          : Math.min(startObj, startArr);
+    const end = Math.max(cleaned.lastIndexOf('}'), cleaned.lastIndexOf(']'));
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1)) as T;
+      } catch {
+        return fallback;
+      }
+    }
+    return fallback;
+  }
+}
+
+function resolveBcp47Language(language: string, rawVoiceSelection: unknown): string {
+  if (language === 'en') return 'en-US';
+  if (rawVoiceSelection === 'bn-tanishaa' || rawVoiceSelection === 'bn-bashkar') {
+    return 'bn-IN';
+  }
+  return 'bn-BD';
+}
+
+interface TtsSpeechPart {
+  text: string;
+  speechMetadata: {
+    speaker?: string;
+    style: string;
+  };
+}
+
+interface SynthesizedAudioResult {
+  audioBase64: string;
+  mimeType: string;
+  model: string;
+}
+
+async function runSingleSpeakerTts(
+  ai: GoogleGenAI,
+  primaryModel: string,
+  parts: TtsSpeechPart[],
+  voiceId: string,
+  languageCode: string,
+  cleanSpokenFallback: string,
+  styleSummary: string
+): Promise<SynthesizedAudioResult> {
+  const isCloned = isClonedVoiceId(voiceId);
+  const candidateModels =
+    primaryModel === 'gemini-3.8-flash-tts' && !isCloned
+      ? ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
+      : [primaryModel];
+
+  const interactionInput = parts.map((part) => ({
+    type: 'text' as const,
+    text: part.text,
+    annotations: [
+      {
+        type: 'speech_metadata' as const,
+        style: part.speechMetadata.style,
+      },
+    ],
+  }));
+
+  let lastError: unknown;
+
+  // Primary: Gemini 3.8 TTS via Interactions API on v1beta
+  for (const model of candidateModels) {
+    try {
+      const interaction = await generateWithRetry(() =>
+        (
+          ai.interactions.create as unknown as (
+            params: Record<string, unknown>
+          ) => Promise<{ output_audio?: { data?: string; mime_type?: string } }>
+        )({
+          model,
+          input: interactionInput,
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [{ language: languageCode, voice: voiceId }],
+          },
+          store: false,
+        })
+      );
+      const audioBase64 = interaction.output_audio?.data?.trim();
+      if (audioBase64) {
+        return {
+          audioBase64,
+          mimeType: interaction.output_audio?.mime_type || 'audio/wav',
+          model,
+        };
+      }
+      lastError = new Error(`Empty audio response from ${model}.`);
+    } catch (err) {
+      lastError = err;
+      if (isInvalidApiKeyError(err) || isQuotaError(err)) {
+        throw err;
+      }
+      const info = unwrapSdkErrorText(err);
+      console.warn(`[TTS Interactions ${model}]`, info.statusCode ?? '', info.readableMessage);
+      // If a replicated/cloned voice itself wasn't found, surface that directly
+      if (isCloned && info.statusCode === 404) {
+        throw err;
+      }
+    }
+  }
+
+  // Secondary: Gemini 3.8 TTS via generateContent if Interactions returned 400/empty
+  for (const model of candidateModels) {
+    try {
+      const response = await generateWithRetry(() =>
+        ai.models.generateContent({
+          model,
+          contents: [{ role: 'user', parts }],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: buildVoiceConfig(voiceId),
+            },
+          },
+        })
+      );
+      const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      const audioBase64 = audioPart?.inlineData?.data?.trim();
+      if (audioBase64) {
+        return {
+          audioBase64,
+          mimeType: audioPart?.inlineData?.mimeType || 'audio/wav',
+          model,
+        };
+      }
+    } catch (err) {
+      lastError = err;
+      if (isInvalidApiKeyError(err) || isQuotaError(err)) {
+        throw err;
+      }
+      const info = unwrapSdkErrorText(err);
+      console.warn(`[TTS generateContent ${model}]`, info.statusCode ?? '', info.readableMessage);
+    }
+  }
+
+  // Tertiary fallback for external API keys that only allow Gemini 2.5 preview TTS
+  if (!isCloned && isMissingOrUnsupportedModelError(lastError)) {
+    const directorPrompt = `Vocal direction: ${styleSummary}\n\nRead the following transcript aloud verbatim without adding or skipping any words:\n${cleanSpokenFallback}`;
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash-preview-tts',
+        contents: [{ role: 'user', parts: [{ text: directorPrompt }] }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceId } },
+          },
+        },
+      });
+      const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      const audioBase64 = audioPart?.inlineData?.data?.trim();
+      if (audioBase64) {
+        return {
+          audioBase64,
+          mimeType: audioPart?.inlineData?.mimeType || 'audio/L16;codec=pcm;rate=24000',
+          model: 'gemini-2.5-flash-preview-tts',
+        };
+      }
+    } catch (err) {
+      lastError = err;
+      const info = unwrapSdkErrorText(err);
+      console.warn('[TTS 2.5 Fallback]', info.statusCode ?? '', info.readableMessage);
+    }
+  }
+
+  throw lastError ?? new Error('Gemini TTS returned an empty audio payload. Please try again.');
+}
+
+async function runDualSpeakerTts(
+  ai: GoogleGenAI,
+  parts: Array<{ text: string; speechMetadata: { speaker: string; style: string } }>,
+  label1: string,
+  voice1: string,
+  label2: string,
+  voice2: string,
+  fallbackDialogueTranscript: string
+): Promise<SynthesizedAudioResult> {
+  const model = 'gemini-3.8-flash-tts';
+  const interactionInput = parts.map((part) => ({
+    type: 'text' as const,
+    text: part.text,
+    annotations: [
+      {
+        type: 'speech_metadata' as const,
+        speaker: part.speechMetadata.speaker,
+        style: part.speechMetadata.style,
+      },
+    ],
+  }));
+
+  let lastError: unknown;
+
+  // Primary: Gemini 3.8 Flash TTS dual-speaker via Interactions API on v1beta
+  try {
+    const interaction = await generateWithRetry(() =>
+      (
+        ai.interactions.create as unknown as (
+          params: Record<string, unknown>
+        ) => Promise<{ output_audio?: { data?: string; mime_type?: string } }>
+      )({
+        model,
+        input: interactionInput,
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: {
+            speakers: [
+              { speaker: label1, voice: voice1 },
+              { speaker: label2, voice: voice2 },
+            ],
+          },
+        },
+        store: false,
+      })
+    );
+    const audioBase64 = interaction.output_audio?.data?.trim();
+    if (audioBase64) {
+      return {
+        audioBase64,
+        mimeType: interaction.output_audio?.mime_type || 'audio/wav',
+        model,
+      };
+    }
+    lastError = new Error('Empty audio response from dual-speaker TTS.');
+  } catch (err) {
+    lastError = err;
+    if (isInvalidApiKeyError(err) || isQuotaError(err)) {
+      throw err;
+    }
+    const info = unwrapSdkErrorText(err);
+    console.warn('[TTS Dual Interactions]', info.statusCode ?? '', info.readableMessage);
+  }
+
+  // Secondary: Gemini 3.8 Flash TTS via generateContent
+  try {
+    const response = await generateWithRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            multiSpeakerVoiceConfig: {
+              speakerVoiceConfigs: [
+                { speaker: label1, voiceConfig: buildVoiceConfig(voice1) },
+                { speaker: label2, voiceConfig: buildVoiceConfig(voice2) },
+              ],
+            },
+          },
+        },
+      })
+    );
+    const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    const audioBase64 = audioPart?.inlineData?.data?.trim();
+    if (audioBase64) {
+      return {
+        audioBase64,
+        mimeType: audioPart?.inlineData?.mimeType || 'audio/wav',
+        model,
+      };
+    }
+  } catch (err) {
+    lastError = err;
+    if (isInvalidApiKeyError(err) || isQuotaError(err)) {
+      throw err;
+    }
+    const info = unwrapSdkErrorText(err);
+    console.warn('[TTS Dual generateContent]', info.statusCode ?? '', info.readableMessage);
+  }
+
+  // Tertiary fallback for external API keys that only allow Gemini 2.5 preview TTS
+  if (!isClonedVoiceId(voice1) && !isClonedVoiceId(voice2) && isMissingOrUnsupportedModelError(lastError)) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash-preview-tts',
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: `TTS the following conversation verbatim:\n${fallbackDialogueTranscript}` }],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            multiSpeakerVoiceConfig: {
+              speakerVoiceConfigs: [
+                { speaker: label1, voiceConfig: { prebuiltVoiceConfig: { voiceName: voice1 } } },
+                { speaker: label2, voiceConfig: { prebuiltVoiceConfig: { voiceName: voice2 } } },
+              ],
+            },
+          },
+        },
+      });
+      const audioPart = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      const audioBase64 = audioPart?.inlineData?.data?.trim();
+      if (audioBase64) {
+        return {
+          audioBase64,
+          mimeType: audioPart?.inlineData?.mimeType || 'audio/L16;codec=pcm;rate=24000',
+          model: 'gemini-2.5-flash-preview-tts',
+        };
+      }
+    } catch (err) {
+      lastError = err;
+      const info = unwrapSdkErrorText(err);
+      console.warn('[TTS Dual 2.5 Fallback]', info.statusCode ?? '', info.readableMessage);
+    }
+  }
+
+  throw (
+    lastError ??
+    new Error(
+      'Gemini TTS returned an empty audio payload for this dialogue. Try simplifying special symbols or splitting into shorter turns.'
+    )
+  );
+}
+
 function extractErrorDetails(
   err: unknown,
   usingCustomKey = false
 ): { status: number; message: string; retryable: boolean; code?: string } {
-  const rawMessage =
-    err instanceof Error ? err.message : typeof err === 'string' ? err : 'Voice generation failed.';
-
-  const lower = rawMessage.toLowerCase();
+  const { statusCode, combined, readableMessage } = unwrapSdkErrorText(err);
+  const lower = combined.toLowerCase();
 
   if (lower.includes('invalid custom gemini api key format')) {
     return {
       status: 400,
-      message: rawMessage,
+      message: readableMessage,
+      retryable: false,
+      code: 'API_KEY_INVALID',
+    };
+  }
+
+  if (isInvalidApiKeyError(err)) {
+    return {
+      status: 400,
+      message: usingCustomKey
+        ? 'Your Custom Gemini API key is invalid. Click your profile name in the top bar to paste a valid key from Google AI Studio or remove it.'
+        : 'Server Gemini API key could not be verified. Add your own free Gemini API key in the top bar to generate voices.',
       retryable: false,
       code: 'API_KEY_INVALID',
     };
@@ -1320,65 +1826,76 @@ function extractErrorDetails(
   }
 
   if (
-    lower.includes('api_key_invalid') ||
+    statusCode === 401 ||
+    statusCode === 403 ||
     lower.includes('permission_denied') ||
-    lower.includes('api key') ||
-    lower.includes('403') ||
-    lower.includes('401')
+    lower.includes('api key')
   ) {
     return {
       status: 403,
       message: usingCustomKey
-        ? 'Your Custom Gemini API key is invalid or lacks permission for this action. Click your profile name in the top bar to update or clear your custom key.'
-        : 'Gemini API authentication or permission check failed. Exact Google voice replication requires a billing-enabled Gemini API key, or use Free Voice Match mode instead.',
+        ? `Your Custom Gemini API key lacks permission for this action (${readableMessage}). Click your profile name in the top bar to update or remove your key.`
+        : `Gemini API permission check failed (${readableMessage}). Exact Google voice replication requires a billing-enabled Gemini API key, or use Free Voice Match mode instead.`,
       retryable: false,
       code: 'API_KEY_REQUIRED',
     };
   }
 
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+  if (isQuotaError(err)) {
     return {
       status: 429,
       message: usingCustomKey
-        ? 'Quota reached on your Custom Gemini API key. Click your profile name in the top bar to paste a new Gemini API key and continue immediately.'
+        ? 'Quota reached on your Custom Gemini API key. Click your profile name in the top bar to paste a new Gemini API key or wait a minute and retry.'
         : 'Demo rate limit reached right now. Click your profile name in the top bar to add your own free Gemini API key and continue immediately.',
       retryable: true,
       code: 'API_KEY_REQUIRED',
     };
   }
 
-  if (lower.includes('not_found') || lower.includes('404')) {
+  if (statusCode === 404 || lower.includes('not_found') || lower.includes('not found')) {
     return {
       status: 404,
-      message: `Requested Gemini TTS resource was unavailable: ${rawMessage}`,
+      message: `Requested Gemini voice resource was unavailable: ${readableMessage}`,
+      retryable: false,
+    };
+  }
+
+  if (statusCode === 400 || lower.includes('invalid_argument')) {
+    return {
+      status: 400,
+      message: readableMessage,
       retryable: false,
     };
   }
 
   if (
-    lower.includes('503') ||
-    lower.includes('500') ||
+    statusCode === 500 ||
+    statusCode === 502 ||
+    statusCode === 503 ||
+    statusCode === 504 ||
     lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
     lower.includes('timeout') ||
     lower.includes('timed out') ||
+    lower.includes('abort') ||
     lower.includes('fetch failed') ||
     lower.includes('econnreset')
   ) {
     return {
       status: 503,
-      message: `Temporary voice server hiccup. ${rawMessage}`,
+      message: `Temporary voice server hiccup: ${readableMessage}`,
       retryable: true,
     };
   }
 
   return {
     status: 500,
-    message: rawMessage,
+    message: readableMessage,
     retryable: false,
   };
 }
 
-async function generateWithRetry<T>(operation: () => Promise<T>, maxAttempts = 3): Promise<T> {
+async function generateWithRetry<T>(operation: () => Promise<T>, maxAttempts = 2): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -1389,7 +1906,7 @@ async function generateWithRetry<T>(operation: () => Promise<T>, maxAttempts = 3
       if (!info.retryable || attempt === maxAttempts) {
         throw err;
       }
-      const delayMs = 600 * Math.pow(2, attempt - 1);
+      const delayMs = 700 * attempt;
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
@@ -1521,19 +2038,22 @@ async function startServer() {
     if (mode === 'free_design') {
       try {
         const ai = getStandardGenAIClient(req);
-        const analysisResponse = await withTimeout(
-          ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: 'audio/wav',
-                    data: sourceAudioBase64,
-                  },
-                },
-                {
-                  text: `Analyze this speaker's voice carefully so we can recreate a close vocal match using Gemini Voice Design TTS.
+        const analysisInteraction = await withTimeout(
+          (
+            ai.interactions.create as unknown as (
+              params: Record<string, unknown>
+            ) => Promise<{ output_text?: string }>
+          )({
+            model: 'gemini-3.5-flash-lite',
+            input: [
+              {
+                type: 'audio',
+                mime_type: 'audio/wav',
+                data: sourceAudioBase64,
+              },
+              {
+                type: 'text',
+                text: `Analyze this speaker's voice carefully so we can recreate a close vocal match using Gemini Voice Design TTS.
 Target language for generated speech: ${language === 'bn' ? 'Bengali (Bangla)' : 'English'}.
 Choose the SINGLE closest matching base voice from this exact catalog:
 ${VOICE_MATCHING_CATALOG}
@@ -1542,37 +2062,32 @@ Return JSON with:
 1. matchedBaseVoice: exact voice name from the catalog above (e.g., "Puck", "Sulafat").
 2. gender: "Male" or "Female".
 3. personaDirection: a concise, vivid vocal direction (under 450 characters) capturing the speaker's pitch register, timbre/warmth, speaking speed, cadence, vocal energy, breathiness, and articulation style so TTS mimics their delivery.`,
-                },
-              ],
-            },
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
+              },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
                 properties: {
-                  matchedBaseVoice: { type: Type.STRING },
-                  gender: { type: Type.STRING },
-                  personaDirection: { type: Type.STRING },
+                  matchedBaseVoice: { type: 'string' },
+                  gender: { type: 'string' },
+                  personaDirection: { type: 'string' },
                 },
+                required: ['matchedBaseVoice', 'gender', 'personaDirection'],
               },
             },
+            store: false,
           }),
-          22000,
+          24000,
           'Voice match analysis timed out. Please try a shorter 10-20s sample.'
         );
 
-        const rawJson = (analysisResponse.text ?? '{}').trim();
-        let parsed: {
+        const parsed = parseJsonFromModelText<{
           matchedBaseVoice?: unknown;
           gender?: unknown;
           personaDirection?: unknown;
-        } = {};
-        try {
-          parsed = JSON.parse(rawJson) as typeof parsed;
-        } catch {
-          parsed = {};
-        }
+        }>(analysisInteraction.output_text, {});
 
         const candidateVoice =
           typeof parsed.matchedBaseVoice === 'string' ? parsed.matchedBaseVoice.trim() : '';
@@ -1763,7 +2278,7 @@ Return JSON with:
       return;
     }
 
-    const model = 'gemini-4-hydrogen';
+    const model = 'gemini-3.5-flash-lite';
     const demoStatus = getDemoStatus(access.uid, Boolean(access.customKey));
 
     try {
@@ -1790,40 +2305,40 @@ RULES:
 SCRIPT:
 ${preparedInput}`;
 
-      const response = await withTimeout(
-        ai.models.generateContent({
+      const interaction = await withTimeout(
+        (
+          ai.interactions.create as unknown as (
+            params: Record<string, unknown>
+          ) => Promise<{ output_text?: string }>
+        )({
           model,
-          contents: analysisPrompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.ARRAY,
+          input: analysisPrompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
               items: {
-                type: Type.OBJECT,
+                type: 'object',
                 properties: {
-                  speaker: { type: Type.STRING },
-                  text: { type: Type.STRING },
-                  emotion: { type: Type.STRING },
-                  styleNote: { type: Type.STRING },
-                  reaction: { type: Type.STRING },
-                  reactionPosition: { type: Type.STRING },
+                  speaker: { type: 'string' },
+                  text: { type: 'string' },
+                  emotion: { type: 'string' },
+                  styleNote: { type: 'string' },
+                  reaction: { type: 'string' },
+                  reactionPosition: { type: 'string' },
                 },
                 required: ['text', 'emotion', 'styleNote', 'reaction', 'reactionPosition'],
               },
             },
           },
+          store: false,
         }),
-        18000,
+        20000,
         'Emotion analysis timed out.'
       );
 
-      let parsedRaw: unknown = [];
-      try {
-        parsedRaw = JSON.parse((response.text ?? '[]').trim());
-      } catch {
-        parsedRaw = [];
-      }
+      const parsedRaw: unknown = parseJsonFromModelText<unknown>(interaction.output_text, []);
 
       let beats = sanitizeEmotionBeats(parsedRaw, voiceMode, label1, safeLabel2);
       if (beats.length === 0) {
@@ -1833,7 +2348,12 @@ ${preparedInput}`;
       res.json({ beats, model, demoStatus });
     } catch (err) {
       const details = extractErrorDetails(err, Boolean(access.customKey));
-      if (details.status === 401 || details.status === 403 || details.status === 429) {
+      if (
+        (details.status === 400 && details.code === 'API_KEY_INVALID') ||
+        details.status === 401 ||
+        details.status === 403 ||
+        details.status === 429
+      ) {
         console.error('[Emotion Analysis Error]', details.status, details.message);
         res
           .status(details.status)
@@ -1872,7 +2392,7 @@ ${preparedInput}`;
 
     const language = body.language === 'en' ? 'en' : 'bn';
     const voiceMode = body.voiceMode === 'dual' ? 'dual' : 'single';
-    const model = 'gemini-4-hydrogen';
+    const model = 'gemini-3.5-flash-lite';
     const demoStatus = getDemoStatus(access.uid, Boolean(access.customKey));
 
     const normalizeWords = (s: string) =>
@@ -1906,33 +2426,37 @@ RULES:
 SCRIPT:
 ${cleanScript}`;
 
-      const response = await withTimeout(
-        ai.models.generateContent({
+      const interaction = await withTimeout(
+        (
+          ai.interactions.create as unknown as (
+            params: Record<string, unknown>
+          ) => Promise<{ output_text?: string }>
+        )({
           model,
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
+          input: prompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
               properties: {
-                taggedScript: { type: Type.STRING },
+                taggedScript: { type: 'string' },
               },
               required: ['taggedScript'],
             },
           },
+          store: false,
         }),
-        14000,
+        18000,
         'Auto-emotion tagging timed out.'
       );
 
-      let candidateTagged = '';
-      try {
-        const parsed = JSON.parse((response.text ?? '{}').trim()) as { taggedScript?: unknown };
-        candidateTagged = typeof parsed.taggedScript === 'string' ? parsed.taggedScript.trim() : '';
-      } catch {
-        candidateTagged = '';
-      }
+      const parsed = parseJsonFromModelText<{ taggedScript?: unknown }>(
+        interaction.output_text,
+        {}
+      );
+      const candidateTagged =
+        typeof parsed.taggedScript === 'string' ? parsed.taggedScript.trim() : '';
 
       const originalNormalized = normalizeWords(cleanScript);
       const candidateNormalized = normalizeWords(candidateTagged);
@@ -1957,7 +2481,12 @@ ${cleanScript}`;
       });
     } catch (err) {
       const details = extractErrorDetails(err, Boolean(access.customKey));
-      if (details.status === 401 || details.status === 403 || details.status === 429) {
+      if (
+        (details.status === 400 && details.code === 'API_KEY_INVALID') ||
+        details.status === 401 ||
+        details.status === 403 ||
+        details.status === 429
+      ) {
         console.error('[Tag Script Error]', details.status, details.message);
         res
           .status(details.status)
@@ -2108,7 +2637,6 @@ ${cleanScript}`;
             return;
           }
 
-          const model = 'gemini-3.8-flash-tts';
           const parts: Array<{ text: string; speechMetadata: { speaker: string; style: string } }> = [];
 
           for (const turn of turns) {
@@ -2170,53 +2698,25 @@ ${cleanScript}`;
             return;
           }
 
-          const response = await withTimeout(
-            generateWithRetry(() =>
-              ai.models.generateContent({
-                model,
-                contents: [
-                  {
-                    role: 'user',
-                    parts,
-                  },
-                ],
-                config: {
-                  responseModalities: ['AUDIO'],
-                  speechConfig: {
-                    multiSpeakerVoiceConfig: {
-                      speakerVoiceConfigs: [
-                        {
-                          speaker: label1,
-                          voiceConfig: buildVoiceConfig(speaker1Resolved.apiVoiceId),
-                        },
-                        {
-                          speaker: safeLabel2,
-                          voiceConfig: buildVoiceConfig(speaker2Resolved.apiVoiceId),
-                        },
-                      ],
-                    },
-                  },
-                },
-              })
+          const fallbackDialogueTranscript = turns
+            .map((t) => `${t.speaker}: ${stripInlineTagsKeepLines(t.text)}`)
+            .join('\n');
+
+          const result = await withTimeout(
+            runDualSpeakerTts(
+              ai,
+              parts,
+              label1,
+              speaker1Resolved.apiVoiceId,
+              safeLabel2,
+              speaker2Resolved.apiVoiceId,
+              fallbackDialogueTranscript
             ),
-            75000,
+            115000,
             'Voice generation timed out. Try shortening the script or checking your connection.'
           );
 
-          const audioPart = response.candidates?.[0]?.content?.parts?.find(
-            (p) => p.inlineData?.data
-          );
-          const audioBase64 = audioPart?.inlineData?.data;
-          const mimeType = audioPart?.inlineData?.mimeType || 'audio/wav';
-
-          if (!audioBase64) {
-            res.status(502).json({
-              error:
-                'Gemini TTS returned an empty audio payload for this dialogue. Try simplifying special symbols or splitting into shorter turns.',
-            });
-            return;
-          }
-
+          const { audioBase64, mimeType } = result;
           const actualDurationSec = measureAudioDurationSeconds(audioBase64, mimeType);
           const updatedDemoStatus = usingCustomKey
             ? getDemoStatus(access.uid, true)
@@ -2225,7 +2725,7 @@ ${cleanScript}`;
           res.json({
             audioBase64,
             mimeType,
-            model,
+            model: result.model,
             actualDurationSec,
             demoStatus: updatedDemoStatus,
           });
@@ -2282,42 +2782,21 @@ ${cleanScript}`;
           return;
         }
 
-        const response = await withTimeout(
-          generateWithRetry(() =>
-            ai.models.generateContent({
-              model,
-              contents: [
-                {
-                  role: 'user',
-                  parts: singleParts,
-                },
-              ],
-              config: {
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  voiceConfig: buildVoiceConfig(speaker1Resolved.apiVoiceId),
-                },
-              },
-            })
+        const result = await withTimeout(
+          runSingleSpeakerTts(
+            ai,
+            model,
+            singleParts,
+            speaker1Resolved.apiVoiceId,
+            resolveBcp47Language(language, body.speaker1Voice),
+            stripInlineTagsKeepLines(script),
+            styleInstruction1
           ),
-          75000,
+          115000,
           'Voice generation timed out. Try shortening the script or checking your connection.'
         );
 
-        const audioPart = response.candidates?.[0]?.content?.parts?.find(
-          (p) => p.inlineData?.data
-        );
-        const audioBase64 = audioPart?.inlineData?.data;
-        const mimeType = audioPart?.inlineData?.mimeType || 'audio/wav';
-
-        if (!audioBase64) {
-          res.status(502).json({
-            error:
-              'Gemini TTS returned an empty audio payload. Please verify your script text and try generating again.',
-          });
-          return;
-        }
-
+        const { audioBase64, mimeType } = result;
         const actualDurationSec = measureAudioDurationSeconds(audioBase64, mimeType);
         const updatedDemoStatus = usingCustomKey
           ? getDemoStatus(access.uid, true)
@@ -2326,7 +2805,7 @@ ${cleanScript}`;
         res.json({
           audioBase64,
           mimeType,
-          model,
+          model: result.model,
           actualDurationSec,
           demoStatus: updatedDemoStatus,
         });
@@ -2346,6 +2825,10 @@ ${cleanScript}`;
     } else {
       await withDemoLock(access.uid, executeTtsGeneration);
     }
+  });
+
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   if (!IS_PRODUCTION) {

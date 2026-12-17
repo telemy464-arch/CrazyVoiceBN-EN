@@ -3,6 +3,7 @@ import {
   AudioLines,
   Captions,
   Download,
+  FileJson,
   Loader2,
   Pause,
   Play,
@@ -25,6 +26,7 @@ interface WaveformPlayerProps {
   onDownloadMp3: (clipId: string) => void;
   onDownloadWav: (clipId: string) => void;
   onDownloadSrt: (clipId: string) => void;
+  onDownloadTimestampJson: (clipId: string) => void;
   onPlayingStateChange?: (isPlaying: boolean) => void;
   onTimeUpdate?: (timeSec: number) => void;
 }
@@ -38,6 +40,7 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
   onDownloadMp3,
   onDownloadWav,
   onDownloadSrt,
+  onDownloadTimestampJson,
   onPlayingStateChange,
   onTimeUpdate,
 }) => {
@@ -283,6 +286,7 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
 
   const isEncodingCurrentMp3 = clip !== null && encodingMp3Id === clip.id;
   const hasSrt = Boolean(clip && clip.srtText.trim().length > 0);
+  const hasCues = Boolean(clip && clip.srtCues.length > 0);
 
   return (
     <section
@@ -331,7 +335,7 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
             </p>
           ) : (
             <p className="mt-0.5 text-xs text-[#94A3B8]">
-              Generate a voiceover to audition and export MP3, WAV &amp; SRT
+              Generate a voiceover to audition and export MP3, WAV, SRT &amp; timestamp.json
             </p>
           )}
         </div>
@@ -393,7 +397,7 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
                 <span className="w-1 h-full rounded-full bg-amber-500 origin-bottom animate-eq-3" />
               </div>
               <span className="text-xs font-medium text-[#CBD5E1]">
-                Synthesizing broadcast audio &amp; SRT…
+                Synthesizing broadcast audio &amp; subtitles…
               </span>
             </>
           ) : (
@@ -489,13 +493,13 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         </div>
       </div>
 
-      {/* Direct MP3, WAV & SRT Export Row */}
-      <div className="mt-4 pt-3.5 border-t border-[#222836] grid grid-cols-3 gap-2">
+      {/* Direct MP3, WAV, SRT & timestamp.json Export Grid */}
+      <div className="mt-4 pt-3.5 border-t border-[#222836] grid grid-cols-2 gap-2">
         <button
           type="button"
           disabled={!clip || isEncodingCurrentMp3}
           onClick={() => clip && onDownloadMp3(clip.id)}
-          className="min-h-[44px] px-2.5 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+          className="min-h-[44px] px-3 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
         >
           {isEncodingCurrentMp3 ? (
             <>
@@ -505,8 +509,7 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           ) : (
             <>
               <Download className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="sm:hidden">.MP3</span>
-              <span className="hidden sm:inline">Save MP3</span>
+              <span>Save MP3</span>
             </>
           )}
         </button>
@@ -515,22 +518,31 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           type="button"
           disabled={!clip}
           onClick={() => clip && onDownloadWav(clip.id)}
-          className="min-h-[44px] px-2.5 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+          className="min-h-[44px] px-3 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
         >
           <Download className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
-          <span className="sm:hidden">.WAV</span>
-          <span className="hidden sm:inline">Save WAV</span>
+          <span>Save WAV</span>
         </button>
 
         <button
           type="button"
           disabled={!hasSrt}
           onClick={() => clip && onDownloadSrt(clip.id)}
-          className="min-h-[44px] px-2.5 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+          className="min-h-[44px] px-3 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
         >
           <Captions className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-          <span className="sm:hidden">.SRT</span>
-          <span className="hidden sm:inline">Save SRT</span>
+          <span>Save SRT</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={!hasCues && !hasSrt}
+          onClick={() => clip && onDownloadTimestampJson(clip.id)}
+          title="Download synced timestamp.json file"
+          className="min-h-[44px] px-3 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
+        >
+          <FileJson className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>timestamp.json</span>
         </button>
       </div>
     </section>

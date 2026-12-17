@@ -69,19 +69,28 @@ function wrapRawPcmAsWav(
  * and ArrayBuffer. Gemini 3.8 unary TTS already outputs a complete RIFF WAV file,
  * so existing RIFF headers are preserved untouched.
  */
-export function base64ToWavAudio(base64Audio: string): {
+export function base64ToWavAudio(
+  base64Audio: string,
+  mimeType = ''
+): {
   wavBlob: Blob;
   wavBuffer: ArrayBuffer;
 } {
-  const binary = atob(base64Audio);
+  const normalizedBase64 = base64Audio.replace(/\s+/g, '');
+  const binary = atob(normalizedBase64);
   const rawBytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     rawBytes[i] = binary.charCodeAt(i);
   }
 
+  const rateMatch = mimeType.match(/rate=(\d+)/i);
+  const parsedRate = rateMatch ? Number(rateMatch[1]) : 24000;
+  const fallbackSampleRate =
+    Number.isFinite(parsedRate) && parsedRate >= 8000 && parsedRate <= 96000 ? parsedRate : 24000;
+
   const finalBytes = hasRiffWavHeader(rawBytes)
     ? rawBytes
-    : wrapRawPcmAsWav(rawBytes, 24000, 1, 16);
+    : wrapRawPcmAsWav(rawBytes, fallbackSampleRate, 1, 16);
 
   const wavBuffer = new ArrayBuffer(finalBytes.byteLength);
   new Uint8Array(wavBuffer).set(finalBytes);
@@ -117,7 +126,7 @@ export function parseWavBuffer(wavBuffer: ArrayBuffer): ParsedWavAudio {
         bitsPerSample = view.getUint16(bodyStart + 14, true) || 16;
       } else if (chunkId === 'data') {
         dataOffset = bodyStart;
-        dataSize = Math.min(chunkSize, wavBuffer.byteLength - bodyStart);
+        dataSize = Math.max(0, Math.min(chunkSize, wavBuffer.byteLength - bodyStart));
         break;
       }
 

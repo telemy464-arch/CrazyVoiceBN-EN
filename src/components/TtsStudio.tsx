@@ -70,6 +70,7 @@ export const TtsStudio: React.FC = () => {
     clearCloneError,
     createClonedVoice,
     deleteClonedVoice,
+    testGpuConnection,
     srtSettings,
     setSrtSettings,
     voiceParams,
@@ -972,6 +973,7 @@ export const TtsStudio: React.FC = () => {
                       onClearCloneError={clearCloneError}
                       onCreateClone={createClonedVoice}
                       onDeleteClone={deleteClonedVoice}
+                      onTestGpuConnection={testGpuConnection}
                       onAssignSpeaker1={(id) => setSpeaker1Voice(id)}
                       onAssignSpeaker2={(id) => setSpeaker2Voice(id)}
                       onClose={() => setIsClonePanelOpen(false)}

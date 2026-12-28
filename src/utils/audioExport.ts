@@ -4,6 +4,7 @@ import {
   formatPlaybackSpeed,
   isDefaultPlaybackSpeed,
   type LanguageId,
+  type VoiceAcousticMetrics,
 } from '../types/tts';
 
 export interface ParsedWavAudio {
@@ -611,6 +612,52 @@ function downmixChannelsSafely(channels: Float32Array[]): Float32Array {
   return out;
 }
 
+function applyHighPassFilter(
+  samples: Float32Array,
+  sampleRate: number,
+  cutoffHz = 80
+): Float32Array {
+  if (samples.length === 0) return samples;
+  const rc = 1 / (2 * Math.PI * cutoffHz);
+  const dt = 1 / Math.max(8000, sampleRate);
+  const alpha = rc / (rc + dt);
+
+  const out = new Float32Array(samples.length);
+  let prevX = 0;
+  let prevY = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i];
+    const y = alpha * (prevY + x - prevX);
+    prevX = x;
+    prevY = y;
+    out[i] = y;
+  }
+  return out;
+}
+
+function applyLowPassHissFilter(
+  samples: Float32Array,
+  sampleRate: number,
+  cutoffHz = 10000
+): Float32Array {
+  if (samples.length === 0) return samples;
+  const nyquist = sampleRate * 0.48;
+  const safeCutoff = Math.min(cutoffHz, nyquist);
+  if (safeCutoff <= 1000) return samples;
+
+  const rc = 1 / (2 * Math.PI * safeCutoff);
+  const dt = 1 / Math.max(8000, sampleRate);
+  const alpha = dt / (rc + dt);
+
+  const out = new Float32Array(samples.length);
+  let prevY = samples[0] || 0;
+  for (let i = 0; i < samples.length; i++) {
+    prevY = prevY + alpha * (samples[i] - prevY);
+    out[i] = prevY;
+  }
+  return out;
+}
+
 function removeDcAndSubsonicHum(samples: Float32Array, sampleRate: number): Float32Array {
   if (samples.length === 0) return samples;
 
@@ -621,23 +668,310 @@ function removeDcAndSubsonicHum(samples: Float32Array, sampleRate: number): Floa
   }
   mean /= samples.length;
 
-  // 1-pole high-pass filter (~75 Hz) strips electrical 50/60 Hz hum & mic rumble without affecting voice
-  const rc = 1 / (2 * Math.PI * 75);
-  const dt = 1 / Math.max(8000, sampleRate);
-  const alpha = rc / (rc + dt);
-
-  const out = new Float32Array(samples.length);
-  let prevX = 0;
-  let prevY = 0;
+  const centered = new Float32Array(samples.length);
   for (let i = 0; i < samples.length; i++) {
     const raw = samples[i];
-    const x = (Number.isFinite(raw) ? raw : 0) - mean;
-    const y = alpha * (prevY + x - prevX);
-    prevX = x;
-    prevY = y;
-    out[i] = y;
+    centered[i] = (Number.isFinite(raw) ? raw : 0) - mean;
+  }
+
+  // Two cascaded 1-pole high-pass stages (~80 Hz) attenuate AC hum & desk rumble cleanly
+  return applyHighPassFilter(applyHighPassFilter(centered, sampleRate, 80), sampleRate, 60);
+}
+
+function computeFrameRmsList(samples: Float32Array, frameSize: number): Float32Array {
+  const numFrames = Math.max(1, Math.ceil(samples.length / frameSize));
+  const rmsList = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const start = f * frameSize;
+    const end = Math.min(samples.length, start + frameSize);
+    let sumSq = 0;
+    for (let i = start; i < end; i++) {
+      sumSq += samples[i] * samples[i];
+    }
+    rmsList[f] = Math.sqrt(sumSq / Math.max(1, end - start));
+  }
+  return rmsList;
+}
+
+function percentileFromSorted(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.round(p * (sorted.length - 1))));
+  return sorted[idx];
+}
+
+/**
+ * Smooth downward expander / noise gate tuned for speech.
+ * Reduces steady room hiss & fan noise without cutting quiet consonant tails.
+ */
+function applyAdaptiveNoiseGate(samples: Float32Array, sampleRate: number): Float32Array {
+  if (samples.length === 0) return samples;
+  const frameSize = Math.max(160, Math.round(sampleRate * 0.02));
+  const rmsList = computeFrameRmsList(samples, frameSize);
+  const sortedRms = Array.from(rmsList).sort((a, b) => a - b);
+
+  const noiseFloor = percentileFromSorted(sortedRms, 0.15);
+  const speechRef = percentileFromSorted(sortedRms, 0.85);
+  if (speechRef <= 1e-5) return samples;
+
+  const threshold = Math.max(noiseFloor * 2.1, speechRef * 0.055);
+  const floorGain = 0.16; // Keep faint natural room tone so silence never sounds abruptly choppy
+  const out = new Float32Array(samples.length);
+
+  let gain = 1;
+  const attackCoeff = Math.exp(-1 / Math.max(1, sampleRate * 0.008));
+  const releaseCoeff = Math.exp(-1 / Math.max(1, sampleRate * 0.12));
+
+  for (let i = 0; i < samples.length; i++) {
+    const f = Math.min(rmsList.length - 1, Math.floor(i / frameSize));
+    const frameRms = rmsList[f];
+    const targetGain =
+      frameRms >= threshold
+        ? 1
+        : Math.max(floorGain, Math.pow(frameRms / Math.max(threshold, 1e-6), 1.6));
+    const coeff = targetGain > gain ? attackCoeff : releaseCoeff;
+    gain = coeff * gain + (1 - coeff) * targetGain;
+    out[i] = samples[i] * gain;
   }
   return out;
+}
+
+/**
+ * Trims leading/trailing dead silence and tightens overly long internal pauses (>0.45s -> 0.30s)
+ * so cloned voice references carry dense, clean vocal timbre.
+ */
+function trimSilenceAndTightenPauses(samples: Float32Array, sampleRate: number): Float32Array {
+  if (samples.length === 0) return samples;
+  const frameSize = Math.max(160, Math.round(sampleRate * 0.02)); // 20ms frames
+  const rmsList = computeFrameRmsList(samples, frameSize);
+  const sortedRms = Array.from(rmsList).sort((a, b) => a - b);
+
+  const noiseFloor = percentileFromSorted(sortedRms, 0.15);
+  const speechRef = percentileFromSorted(sortedRms, 0.88);
+  if (speechRef <= 1e-5) return samples;
+
+  const activeThreshold = Math.max(noiseFloor * 2.4, speechRef * 0.08);
+  let firstActive = 0;
+  let lastActive = rmsList.length - 1;
+
+  while (firstActive < rmsList.length && rmsList[firstActive] < activeThreshold) {
+    firstActive++;
+  }
+  while (lastActive > firstActive && rmsList[lastActive] < activeThreshold) {
+    lastActive--;
+  }
+
+  // Fallback if clip is extremely quiet throughout
+  if (firstActive >= lastActive) return samples;
+
+  const padFrames = Math.max(1, Math.round(0.06 / 0.02)); // 60ms breathing margin
+  const startFrame = Math.max(0, firstActive - padFrames);
+  const endFrame = Math.min(rmsList.length - 1, lastActive + padFrames);
+
+  const maxPauseFrames = Math.round(0.45 / 0.02); // >450ms pause triggers tightening
+  const keptPauseFrames = Math.round(0.28 / 0.02); // tighten down to 280ms
+  const keepSegments: Array<{ start: number; end: number }> = [];
+
+  let cursor = startFrame;
+  let segStart = startFrame;
+  while (cursor <= endFrame) {
+    if (rmsList[cursor] < activeThreshold) {
+      let silentEnd = cursor;
+      while (silentEnd <= endFrame && rmsList[silentEnd] < activeThreshold) {
+        silentEnd++;
+      }
+      const runLen = silentEnd - cursor;
+      if (runLen > maxPauseFrames) {
+        const leftKeep = Math.floor(keptPauseFrames / 2);
+        const rightKeep = keptPauseFrames - leftKeep;
+        keepSegments.push({
+          start: segStart * frameSize,
+          end: Math.min(samples.length, (cursor + leftKeep) * frameSize),
+        });
+        segStart = Math.max(cursor + leftKeep, silentEnd - rightKeep);
+      }
+      cursor = silentEnd;
+    } else {
+      cursor++;
+    }
+  }
+
+  keepSegments.push({
+    start: segStart * frameSize,
+    end: Math.min(samples.length, (endFrame + 1) * frameSize),
+  });
+
+  // Never shorten a valid clip below 1.2s accidentally
+  const totalKept = keepSegments.reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
+  if (totalKept < sampleRate * 1.2) {
+    return samples;
+  }
+
+  const out = new Float32Array(totalKept);
+  const fadeSamples = Math.min(Math.round(sampleRate * 0.008), 192);
+  let writePos = 0;
+
+  for (let sIdx = 0; sIdx < keepSegments.length; sIdx++) {
+    const seg = keepSegments[sIdx];
+    const len = seg.end - seg.start;
+    if (len <= 0) continue;
+    for (let i = 0; i < len; i++) {
+      let sample = samples[seg.start + i];
+      if (sIdx > 0 && i < fadeSamples) {
+        sample *= i / fadeSamples;
+      } else if (sIdx < keepSegments.length - 1 && i >= len - fadeSamples) {
+        sample *= (len - 1 - i) / fadeSamples;
+      }
+      out[writePos++] = sample;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Measures real acoustic metrics (median fundamental pitch Hz, pitch range,
+ * speaking pace/modulation, energy dynamics, and pause ratio) directly from speech PCM.
+ */
+export function analyzeVoiceAcoustics(
+  samples: Float32Array,
+  sampleRate: number,
+  originalDurationSec: number,
+  cleanedDurationSec: number,
+  noiseReduced: boolean
+): VoiceAcousticMetrics {
+  const frameSize = Math.max(256, Math.round(sampleRate * 0.04)); // 40ms window for pitch
+  const hopSize = Math.max(128, Math.round(sampleRate * 0.02)); // 20ms hop
+  const minLag = Math.max(20, Math.floor(sampleRate / 380)); // up to 380 Hz
+  const maxLag = Math.min(frameSize - 2, Math.floor(sampleRate / 65)); // down to 65 Hz
+
+  const frameEnergies: number[] = [];
+  for (let start = 0; start + frameSize <= samples.length; start += hopSize) {
+    let sumSq = 0;
+    for (let i = 0; i < frameSize; i++) {
+      const v = samples[start + i];
+      sumSq += v * v;
+    }
+    frameEnergies.push(Math.sqrt(sumSq / frameSize));
+  }
+
+  const sortedE = [...frameEnergies].sort((a, b) => a - b);
+  const peakRef = percentileFromSorted(sortedE, 0.92);
+  const noiseRef = percentileFromSorted(sortedE, 0.15);
+  const voicedThresh = Math.max(noiseRef * 2.2, peakRef * 0.14);
+
+  const pitchSamplesHz: number[] = [];
+  let activeFrames = 0;
+  let syllablePeaks = 0;
+  let prevWasHigh = false;
+  const syllThresh = Math.max(voicedThresh * 1.15, peakRef * 0.25);
+
+  for (let f = 0; f < frameEnergies.length; f++) {
+    const energy = frameEnergies[f];
+    const isActive = energy >= voicedThresh;
+    if (isActive) activeFrames++;
+
+    const isHigh = energy >= syllThresh;
+    if (isHigh && !prevWasHigh) {
+      syllablePeaks++;
+    }
+    prevWasHigh = isHigh;
+
+    // Limit autocorrelation analysis to active frames (stride up to ~180 frames for speed)
+    if (!isActive || f % 2 !== 0 || pitchSamplesHz.length >= 220) continue;
+
+    const start = f * hopSize;
+    let bestLag = -1;
+    let bestCorr = 0;
+
+    // Compute frame variance for normalized autocorrelation
+    let framePower = 0;
+    for (let i = 0; i < frameSize; i++) {
+      const v = samples[start + i];
+      framePower += v * v;
+    }
+    if (framePower <= 1e-6) continue;
+
+    const lagCount = maxLag - minLag + 1;
+    const corrs = new Float32Array(lagCount);
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let sum = 0;
+      let p1 = 0;
+      let p2 = 0;
+      const limit = frameSize - lag;
+      for (let i = 0; i < limit; i += 2) {
+        const a = samples[start + i];
+        const b = samples[start + i + lag];
+        sum += a * b;
+        p1 += a * a;
+        p2 += b * b;
+      }
+      const denom = Math.sqrt(p1 * p2);
+      const corr = denom > 1e-7 ? sum / denom : 0;
+      corrs[lag - minLag] = corr;
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestLag = lag;
+      }
+    }
+
+    // Octave-error prevention: pick the earliest local peak within 92% of the global max
+    if (bestCorr >= 0.45) {
+      const peakCutoff = bestCorr * 0.92;
+      for (let idx = 1; idx < lagCount - 1; idx++) {
+        const c = corrs[idx];
+        if (c >= peakCutoff && c >= corrs[idx - 1] && c >= corrs[idx + 1]) {
+          bestLag = minLag + idx;
+          break;
+        }
+      }
+    }
+
+    if (bestLag > 0 && bestCorr >= 0.45) {
+      const hz = sampleRate / bestLag;
+      if (hz >= 65 && hz <= 380) {
+        pitchSamplesHz.push(hz);
+      }
+    }
+  }
+
+  const sortedHz = pitchSamplesHz.sort((a, b) => a - b);
+  const medianPitchHz =
+    sortedHz.length > 0 ? Math.round(percentileFromSorted(sortedHz, 0.5)) : 160;
+  const pitchMinHz =
+    sortedHz.length > 0 ? Math.round(percentileFromSorted(sortedHz, 0.12)) : medianPitchHz;
+  const pitchMaxHz =
+    sortedHz.length > 0 ? Math.round(percentileFromSorted(sortedHz, 0.88)) : medianPitchHz;
+
+  const spread = Math.max(0, pitchMaxHz - pitchMinHz);
+  const pitchRangeLabel: VoiceAcousticMetrics['pitchRangeLabel'] =
+    spread >= 85 ? 'Expressive' : spread >= 42 ? 'Balanced' : 'Narrow';
+
+  const totalFrames = Math.max(1, frameEnergies.length);
+  const pauseRatio = Math.max(0, Math.min(1, 1 - activeFrames / totalFrames));
+  const activeSec = Math.max(0.4, cleanedDurationSec * (1 - pauseRatio * 0.65));
+  const speakingDensity = Math.round((syllablePeaks / activeSec) * 10) / 10;
+
+  const paceLabel: VoiceAcousticMetrics['paceLabel'] =
+    speakingDensity >= 3.4 ? 'Fast' : speakingDensity >= 2.2 ? 'Moderate' : 'Slow';
+
+  const meanActiveRms =
+    sortedE.length > 0 ? percentileFromSorted(sortedE, 0.6) / Math.max(1e-5, peakRef) : 0.45;
+  const energyLabel: VoiceAcousticMetrics['energyLabel'] =
+    meanActiveRms >= 0.56 ? 'Energetic' : meanActiveRms >= 0.36 ? 'Balanced' : 'Soft';
+
+  return {
+    medianPitchHz,
+    pitchMinHz,
+    pitchMaxHz,
+    pitchRangeLabel,
+    paceLabel,
+    energyLabel,
+    pauseRatio: Math.round(pauseRatio * 100) / 100,
+    speakingDensity,
+    originalDurationSec: Math.round(originalDurationSec * 100) / 100,
+    cleanedDurationSec: Math.round(cleanedDurationSec * 100) / 100,
+    noiseReduced,
+  };
 }
 
 function resampleToTargetRate(
@@ -711,20 +1045,37 @@ function normalizeSpeechLevel(samples: Float32Array): {
   return { normalized: out, peak, rms };
 }
 
-/**
- * Cleans, downmixes, filters 50/60Hz hum, normalizes volume, and resamples
- * Float32 PCM channels to 24kHz mono 16-bit signed little-endian RIFF WAV.
- */
-export function encodePcmChannelsTo24kMonoWav(
-  channels: Float32Array[],
-  sourceSampleRate: number
-): {
+export interface AudioCleanOptions {
+  autoClean?: boolean;
+}
+
+export interface PreparedWavSampleResult {
   wavBlob: Blob;
   wavUrl: string;
   base64: string;
   durationSec: number;
+  originalDurationSec: number;
   inputPeak: number;
+  acousticMetrics: VoiceAcousticMetrics;
+}
+
+/**
+ * Pure PCM conditioning pipeline (safe in both browser and Node tests).
+ * Cleans noise/rumble/hiss, optionally trims dead silence and long pauses,
+ * normalizes level, resamples to 24kHz mono, and extracts acoustic metrics.
+ */
+export function prepareSpeechSamples24k(
+  channels: Float32Array[],
+  sourceSampleRate: number,
+  options: AudioCleanOptions = {}
+): {
+  samples24k: Float32Array;
+  originalDurationSec: number;
+  cleanedDurationSec: number;
+  inputPeak: number;
+  acousticMetrics: VoiceAcousticMetrics;
 } {
+  const autoClean = options.autoClean !== false;
   const mono = downmixChannelsSafely(channels);
   const rawDuration = sourceSampleRate > 0 ? mono.length / sourceSampleRate : 0;
 
@@ -735,13 +1086,20 @@ export function encodePcmChannelsTo24kMonoWav(
   }
 
   const maxSourceSamples = Math.min(mono.length, Math.ceil(45 * sourceSampleRate));
-  const trimmed = mono.subarray(0, maxSourceSamples);
-  const cappedDuration = trimmed.length / sourceSampleRate;
+  const capped = mono.subarray(0, maxSourceSamples);
+  const originalDurationSec = capped.length / sourceSampleRate;
 
-  const cleaned = removeDcAndSubsonicHum(trimmed, sourceSampleRate);
   const targetSampleRate = 24000;
-  const resampled = resampleToTargetRate(cleaned, sourceSampleRate, targetSampleRate);
-  const { normalized, peak } = normalizeSpeechLevel(resampled);
+  const dehummed = removeDcAndSubsonicHum(capped, sourceSampleRate);
+  let working = resampleToTargetRate(dehummed, sourceSampleRate, targetSampleRate);
+
+  if (autoClean) {
+    working = applyLowPassHissFilter(working, targetSampleRate, 10000);
+    working = applyAdaptiveNoiseGate(working, targetSampleRate);
+    working = trimSilenceAndTightenPauses(working, targetSampleRate);
+  }
+
+  const { normalized, peak } = normalizeSpeechLevel(working);
 
   if (peak < 0.0005) {
     throw new Error(
@@ -749,15 +1107,46 @@ export function encodePcmChannelsTo24kMonoWav(
     );
   }
 
-  const pcmBytes = new Uint8Array(normalized.length * 2);
+  const cleanedDurationSec = normalized.length / targetSampleRate;
+  const acousticMetrics = analyzeVoiceAcoustics(
+    normalized,
+    targetSampleRate,
+    originalDurationSec,
+    cleanedDurationSec,
+    autoClean
+  );
+
+  return {
+    samples24k: normalized,
+    originalDurationSec,
+    cleanedDurationSec,
+    inputPeak: peak,
+    acousticMetrics,
+  };
+}
+
+/**
+ * Cleans, downmixes, filters rumble/hiss, trims dead silence, normalizes volume,
+ * extracts pitch/pace/energy metrics, and encodes to 24kHz mono 16-bit RIFF WAV.
+ */
+export function encodePcmChannelsTo24kMonoWav(
+  channels: Float32Array[],
+  sourceSampleRate: number,
+  options: AudioCleanOptions = {}
+): PreparedWavSampleResult {
+  const prepared = prepareSpeechSamples24k(channels, sourceSampleRate, options);
+  const { samples24k, cleanedDurationSec, originalDurationSec, inputPeak, acousticMetrics } =
+    prepared;
+
+  const pcmBytes = new Uint8Array(samples24k.length * 2);
   const pcmView = new DataView(pcmBytes.buffer);
-  for (let i = 0; i < normalized.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, normalized[i]));
+  for (let i = 0; i < samples24k.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples24k[i]));
     const int16 = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
     pcmView.setInt16(i * 2, int16, true);
   }
 
-  const wavBytes = wrapRawPcmAsWav(pcmBytes, targetSampleRate, 1, 16);
+  const wavBytes = wrapRawPcmAsWav(pcmBytes, 24000, 1, 16);
   const wavArrayBuffer = new ArrayBuffer(wavBytes.byteLength);
   new Uint8Array(wavArrayBuffer).set(wavBytes);
   const wavBlob = new Blob([wavArrayBuffer], { type: 'audio/wav' });
@@ -768,21 +1157,21 @@ export function encodePcmChannelsTo24kMonoWav(
     wavBlob,
     wavUrl,
     base64,
-    durationSec: cappedDuration,
-    inputPeak: peak,
+    durationSec: cleanedDurationSec,
+    originalDurationSec,
+    inputPeak,
+    acousticMetrics,
   };
 }
 
 /**
  * Decodes any browser-supported audio file and converts it cleanly
- * to 24kHz, mono, 16-bit signed little-endian RIFF WAV.
+ * to 24kHz, mono, 16-bit signed little-endian RIFF WAV with optional noise cleanup & trimming.
  */
-export async function convertAudioBlobTo24kMonoWav(inputBlob: Blob): Promise<{
-  wavBlob: Blob;
-  wavUrl: string;
-  base64: string;
-  durationSec: number;
-}> {
+export async function convertAudioBlobTo24kMonoWav(
+  inputBlob: Blob,
+  options: AudioCleanOptions = {}
+): Promise<PreparedWavSampleResult> {
   const inputBuffer = await inputBlob.arrayBuffer();
   const AudioCtx =
     window.AudioContext ||
@@ -809,11 +1198,5 @@ export async function convertAudioBlobTo24kMonoWav(inputBlob: Blob): Promise<{
     channels.push(decoded.getChannelData(ch));
   }
 
-  const result = encodePcmChannelsTo24kMonoWav(channels, decoded.sampleRate);
-  return {
-    wavBlob: result.wavBlob,
-    wavUrl: result.wavUrl,
-    base64: result.base64,
-    durationSec: result.durationSec,
-  };
+  return encodePcmChannelsTo24kMonoWav(channels, decoded.sampleRate, options);
 }

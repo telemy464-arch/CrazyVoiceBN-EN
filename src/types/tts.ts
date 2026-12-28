@@ -114,10 +114,24 @@ export type BanglaVoiceModelId =
 
 export type SpeakerVoiceId = BanglaVoiceModelId | GeminiVoiceName | string;
 
-export type VoiceCloneMode = 'free_design' | 'replicated';
+export type VoiceCloneMode = 'free_design' | 'replicated' | 'custom_gpu';
+
+export interface VoiceAcousticMetrics {
+  medianPitchHz: number;
+  pitchMinHz: number;
+  pitchMaxHz: number;
+  pitchRangeLabel: 'Narrow' | 'Balanced' | 'Expressive';
+  paceLabel: 'Slow' | 'Moderate' | 'Fast';
+  energyLabel: 'Soft' | 'Balanced' | 'Energetic';
+  pauseRatio: number;
+  speakingDensity: number;
+  originalDurationSec: number;
+  cleanedDurationSec: number;
+  noiseReduced: boolean;
+}
 
 export interface ClonedVoice {
-  id: string; // Gemini voice_... / voicekey_... OR free vdesign_... identifier
+  id: string; // Gemini voice_... / voicekey_..., free vdesign_..., OR custom GPU gpuv_...
   name: string;
   language: LanguageId;
   createdAt: number;
@@ -126,6 +140,20 @@ export interface ClonedVoice {
   cloneMode?: VoiceCloneMode;
   baseVoiceName?: GeminiVoiceName;
   personaDirection?: string;
+  accentHint?: string;
+  recommendedPitchOffset?: number;
+  recommendedStability?: number;
+  acousticMetrics?: VoiceAcousticMetrics;
+  gpuEndpointUrl?: string;
+  referenceTranscript?: string;
+  referenceAudioBase64?: string;
+}
+
+export interface GpuTestResponse {
+  ok: boolean;
+  latencyMs?: number;
+  info?: string;
+  error?: string;
 }
 
 export interface SrtSettings {
@@ -284,6 +312,10 @@ export function isClonedVoiceId(voiceId: string): boolean {
 
 export function isFreeDesignVoiceId(voiceId: string): boolean {
   return voiceId.startsWith('vdesign_');
+}
+
+export function isCustomGpuVoiceId(voiceId: string): boolean {
+  return voiceId.startsWith('gpuv_');
 }
 
 export const LANGUAGE_OPTIONS: LanguageOption[] = [

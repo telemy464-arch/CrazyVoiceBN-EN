@@ -17,6 +17,7 @@ import {
   findVoicePreset,
   formatPlaybackSpeed,
   isDefaultPlaybackSpeed,
+  isCustomGpuVoiceId,
   isFreeDesignVoiceId,
   LANGUAGE_OPTIONS,
   SAMPLE_SCRIPTS,
@@ -26,12 +27,14 @@ import {
   type DemoStatus,
   type EmotionBeat,
   type GenerateTtsResponse,
+  type GpuTestResponse,
   type LanguageId,
   type SpeakerVoiceId,
   type SrtCue,
   type SrtSettings,
   type TagScriptResponse,
   type TonePresetId,
+  type VoiceAcousticMetrics,
   type VoiceClip,
   type VoiceCloneMode,
   type VoiceMode,
@@ -129,6 +132,10 @@ export interface CloneVoiceInput {
   mode: VoiceCloneMode;
   sourceAudioBase64: string;
   consentAudioBase64?: string;
+  acousticMetrics?: VoiceAcousticMetrics;
+  gpuEndpointUrl?: string;
+  gpuAuthToken?: string;
+  referenceTranscript?: string;
 }
 
 export interface UseGeminiTtsReturn {
@@ -151,6 +158,7 @@ export interface UseGeminiTtsReturn {
   clearCloneError: () => void;
   createClonedVoice: (input: CloneVoiceInput) => Promise<ClonedVoice | null>;
   deleteClonedVoice: (voiceId: string) => Promise<void>;
+  testGpuConnection: (endpointUrl: string, authToken?: string) => Promise<GpuTestResponse>;
   srtSettings: SrtSettings;
   setSrtSettings: React.Dispatch<React.SetStateAction<SrtSettings>>;
   voiceParams: VoiceParameters;
@@ -235,7 +243,17 @@ function persistClonedVoices(voices: ClonedVoice[]): void {
   try {
     window.localStorage.setItem(CLONED_VOICES_STORAGE_KEY, JSON.stringify(voices));
   } catch {
-    // Ignore storage quota errors gracefully
+    // Fallback: persist metadata without large base64 GPU reference clips when quota is tight
+    try {
+      const compact = voices.map((v) =>
+        v.referenceAudioBase64 && v.referenceAudioBase64.length > 200000
+          ? { ...v, referenceAudioBase64: undefined }
+          : v
+      );
+      window.localStorage.setItem(CLONED_VOICES_STORAGE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore storage quota errors gracefully
+    }
   }
 }
 
@@ -290,6 +308,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const lastEmotionErrorRef = useRef<{ message: string; status?: number; code?: string } | null>(
     null
   );
+  // Keep optional external GPU tokens & large reference audio strictly in session memory
+  const gpuTokensRef = useRef<Record<string, string>>({});
+  const gpuAudioRef = useRef<Record<string, string>>({});
 
   useEffect(() => {
     const urls = createdUrlsRef.current;
@@ -657,12 +678,95 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     [user]
   );
 
+  const testGpuConnection = useCallback(
+    async (endpointUrl: string, authToken?: string): Promise<GpuTestResponse> => {
+      try {
+        const response = await fetchWithGoogleAuth(
+          '/api/gpu/test',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              endpointUrl: endpointUrl.trim(),
+              authToken: authToken?.trim() || undefined,
+            }),
+          },
+          16000
+        );
+        const payload = await parseResponsePayload(response);
+        if (!response.ok || payload.ok === false) {
+          return {
+            ok: false,
+            error:
+              typeof payload.error === 'string' && payload.error.trim().length > 0
+                ? payload.error
+                : `GPU health check failed (status ${response.status}).`,
+          };
+        }
+        return {
+          ok: true,
+          latencyMs: typeof payload.latencyMs === 'number' ? payload.latencyMs : undefined,
+          info: typeof payload.info === 'string' ? payload.info : 'Connected and ready',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error ? err.message : 'Could not reach custom GPU server.',
+        };
+      }
+    },
+    [fetchWithGoogleAuth]
+  );
+
   const createClonedVoice = useCallback(
     async (input: CloneVoiceInput): Promise<ClonedVoice | null> => {
       setIsCloning(true);
       setCloneError(null);
 
       try {
+        if (input.mode === 'custom_gpu') {
+          const endpointUrl = (input.gpuEndpointUrl ?? '').trim().replace(/\/+$/, '');
+          if (!endpointUrl) {
+            throw new Error('Enter your custom GPU server HTTPS URL before saving.');
+          }
+          const check = await testGpuConnection(endpointUrl, input.gpuAuthToken);
+          if (!check.ok) {
+            throw new Error(check.error || 'Could not reach your custom GPU server.');
+          }
+
+          const gpuVoiceId = `gpuv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          const trimmedToken = (input.gpuAuthToken ?? '').trim();
+          if (trimmedToken) {
+            gpuTokensRef.current[gpuVoiceId] = trimmedToken;
+          }
+          gpuAudioRef.current[gpuVoiceId] = input.sourceAudioBase64;
+
+          const createdGpu: ClonedVoice = {
+            id: gpuVoiceId,
+            name: input.name.trim().slice(0, 60),
+            language: input.language,
+            createdAt: Date.now(),
+            stored: true,
+            cloneMode: 'custom_gpu',
+            gpuEndpointUrl: endpointUrl,
+            referenceTranscript: (input.referenceTranscript ?? '').trim().slice(0, 1200) || undefined,
+            referenceAudioBase64: input.sourceAudioBase64,
+            acousticMetrics: input.acousticMetrics,
+          };
+
+          setClonedVoices((prev) => {
+            const next = [createdGpu, ...prev.filter((v) => v.id !== createdGpu.id)];
+            persistClonedVoices(next);
+            return next;
+          });
+
+          setSpeaker1Voice(createdGpu.id);
+          return createdGpu;
+        }
+
         const response = await fetchWithGoogleAuth(
           '/api/voices/clone',
           {
@@ -670,7 +774,14 @@ export function useGeminiTts(): UseGeminiTtsReturn {
             headers: {
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify(input),
+            body: JSON.stringify({
+              name: input.name,
+              language: input.language,
+              mode: input.mode,
+              sourceAudioBase64: input.sourceAudioBase64,
+              consentAudioBase64: input.consentAudioBase64,
+              acousticMetrics: input.acousticMetrics,
+            }),
           },
           45000
         );
@@ -687,10 +798,15 @@ export function useGeminiTts(): UseGeminiTtsReturn {
           throw new Error(message);
         }
 
-        const created = payload?.voice as ClonedVoice | undefined;
-        if (!created || !created.id) {
+        const rawCreated = payload?.voice as ClonedVoice | undefined;
+        if (!rawCreated || !rawCreated.id) {
           throw new Error('Server did not return a cloned voice profile.');
         }
+
+        const created: ClonedVoice = {
+          ...rawCreated,
+          acousticMetrics: input.acousticMetrics ?? rawCreated.acousticMetrics,
+        };
 
         setClonedVoices((prev) => {
           const next = [created, ...prev.filter((v) => v.id !== created.id)];
@@ -699,6 +815,18 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         });
 
         setSpeaker1Voice(created.id);
+        if (created.cloneMode === 'free_design') {
+          setVoiceParams((prev) => ({
+            pitch:
+              typeof created.recommendedPitchOffset === 'number'
+                ? created.recommendedPitchOffset
+                : prev.pitch,
+            stability:
+              typeof created.recommendedStability === 'number'
+                ? created.recommendedStability
+                : prev.stability,
+          }));
+        }
         return created;
       } catch (err) {
         const message =
@@ -711,11 +839,14 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         setIsCloning(false);
       }
     },
-    [fetchWithGoogleAuth, syncDemoAndPromptFromPayload]
+    [fetchWithGoogleAuth, syncDemoAndPromptFromPayload, testGpuConnection]
   );
 
   const deleteClonedVoice = useCallback(
     async (voiceId: string) => {
+      delete gpuTokensRef.current[voiceId];
+      delete gpuAudioRef.current[voiceId];
+
       setClonedVoices((prev) => {
         const next = prev.filter((v) => v.id !== voiceId);
         persistClonedVoices(next);
@@ -724,6 +855,10 @@ export function useGeminiTts(): UseGeminiTtsReturn {
 
       setSpeaker1Voice((curr) => (curr === voiceId ? 'bn-nabanita' : curr));
       setSpeaker2Voice((curr) => (curr === voiceId ? 'bn-pradeep' : curr));
+
+      if (isCustomGpuVoiceId(voiceId) || isFreeDesignVoiceId(voiceId)) {
+        return;
+      }
 
       try {
         await fetchWithGoogleAuth(`/api/voices/${encodeURIComponent(voiceId)}`, {
@@ -949,47 +1084,92 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       const cloned2 =
         voiceMode === 'dual' ? clonedVoices.find((v) => v.id === speaker2Voice) : undefined;
 
-      const speaker1Design =
-        cloned1?.baseVoiceName && cloned1.personaDirection
-          ? {
-              baseVoiceName: cloned1.baseVoiceName,
-              personaDirection: cloned1.personaDirection,
-            }
-          : undefined;
-      const speaker2Design =
-        cloned2?.baseVoiceName && cloned2.personaDirection
-          ? {
-              baseVoiceName: cloned2.baseVoiceName,
-              personaDirection: cloned2.personaDirection,
-            }
-          : undefined;
+      const isGpuSpeaker1 = Boolean(cloned1 && (cloned1.cloneMode === 'custom_gpu' || isCustomGpuVoiceId(cloned1.id)));
+      const isGpuSpeaker2 = Boolean(cloned2 && (cloned2.cloneMode === 'custom_gpu' || isCustomGpuVoiceId(cloned2.id)));
 
-      const response = await fetchWithGoogleAuth(
-        '/api/tts',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
+      if (voiceMode === 'dual' && (isGpuSpeaker1 || isGpuSpeaker2)) {
+        throw new Error(
+          'Custom GPU cloned voices work in Single Speaker mode. Switch Voice Mode to Single Speaker to generate with this clone.'
+        );
+      }
+
+      let response: Response;
+
+      if (isGpuSpeaker1 && cloned1) {
+        const refAudio = gpuAudioRef.current[cloned1.id] || cloned1.referenceAudioBase64;
+        if (!cloned1.gpuEndpointUrl) {
+          throw new Error('This Custom GPU voice is missing its server URL. Please re-create it.');
+        }
+        if (!refAudio) {
+          throw new Error(
+            'Reference audio for this Custom GPU voice was cleared by browser storage limits. Please re-add it in Voice Clone Studio.'
+          );
+        }
+
+        response = await fetchWithGoogleAuth(
+          '/api/tts/custom-gpu',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              endpointUrl: cloned1.gpuEndpointUrl,
+              authToken: gpuTokensRef.current[cloned1.id] || undefined,
+              text: trimmed,
+              language,
+              referenceAudioBase64: refAudio,
+              referenceText: cloned1.referenceTranscript || '',
+              speed: 1,
+              pitch: voiceParams.pitch,
+              voiceName: cloned1.name,
+            }),
           },
-          body: JSON.stringify({
-            script: trimmed,
-            language,
-            tonePreset,
-            customTone: tonePreset === 'custom' ? customTone.trim() : undefined,
-            voiceMode,
-            speaker1Voice,
-            speaker2Voice: voiceMode === 'dual' ? speaker2Voice : undefined,
-            speaker1Label: 'Speaker 1',
-            speaker2Label: 'Speaker 2',
-            speaker1Design,
-            speaker2Design,
-            pitch: voiceParams.pitch,
-            stability: voiceParams.stability,
-            emotionBeats: tonePreset === 'auto' ? beatsForGeneration : undefined,
-          }),
-        },
-        130000
-      );
+          130000
+        );
+      } else {
+        const speaker1Design =
+          cloned1?.baseVoiceName && cloned1.personaDirection
+            ? {
+                baseVoiceName: cloned1.baseVoiceName,
+                personaDirection: cloned1.personaDirection,
+              }
+            : undefined;
+        const speaker2Design =
+          cloned2?.baseVoiceName && cloned2.personaDirection
+            ? {
+                baseVoiceName: cloned2.baseVoiceName,
+                personaDirection: cloned2.personaDirection,
+              }
+            : undefined;
+
+        response = await fetchWithGoogleAuth(
+          '/api/tts',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              script: trimmed,
+              language,
+              tonePreset,
+              customTone: tonePreset === 'custom' ? customTone.trim() : undefined,
+              voiceMode,
+              speaker1Voice,
+              speaker2Voice: voiceMode === 'dual' ? speaker2Voice : undefined,
+              speaker1Label: 'Speaker 1',
+              speaker2Label: 'Speaker 2',
+              speaker1Design,
+              speaker2Design,
+              pitch: voiceParams.pitch,
+              stability: voiceParams.stability,
+              emotionBeats: tonePreset === 'auto' ? beatsForGeneration : undefined,
+            }),
+          },
+          130000
+        );
+      }
 
       const payload = await parseResponsePayload(response);
 
@@ -1425,6 +1605,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     clearCloneError,
     createClonedVoice,
     deleteClonedVoice,
+    testGpuConnection,
     srtSettings,
     setSrtSettings,
     voiceParams,

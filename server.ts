@@ -3,6 +3,8 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
+import dns from 'dns/promises';
+import net from 'net';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
@@ -328,12 +330,27 @@ interface TtsRequestBody {
   emotionBeats?: unknown;
 }
 
+interface AcousticMetricsPayload {
+  medianPitchHz?: unknown;
+  pitchMinHz?: unknown;
+  pitchMaxHz?: unknown;
+  pitchRangeLabel?: unknown;
+  paceLabel?: unknown;
+  energyLabel?: unknown;
+  pauseRatio?: unknown;
+  speakingDensity?: unknown;
+  originalDurationSec?: unknown;
+  cleanedDurationSec?: unknown;
+  noiseReduced?: unknown;
+}
+
 interface CloneVoiceRequestBody {
   name?: unknown;
   language?: unknown;
   mode?: unknown;
   sourceAudioBase64?: unknown;
   consentAudioBase64?: unknown;
+  acousticMetrics?: AcousticMetricsPayload;
 }
 
 const VOICE_MATCHING_CATALOG = [
@@ -708,7 +725,7 @@ function resolveVoiceSelection(
       typeof designSpec.baseVoiceName === 'string' ? designSpec.baseVoiceName.trim() : '';
     const persona =
       typeof designSpec.personaDirection === 'string'
-        ? designSpec.personaDirection.trim().slice(0, 600)
+        ? designSpec.personaDirection.trim().slice(0, 900)
         : '';
     if (ALLOWED_VOICES.has(baseName)) {
       return {
@@ -2037,6 +2054,45 @@ async function startServer() {
 
     if (mode === 'free_design') {
       try {
+        const metrics = body.acousticMetrics;
+        const safeNum = (val: unknown, min: number, max: number): number | null =>
+          typeof val === 'number' && Number.isFinite(val)
+            ? Math.max(min, Math.min(max, val))
+            : null;
+        const medianHz = safeNum(metrics?.medianPitchHz, 65, 380);
+        const minHz = safeNum(metrics?.pitchMinHz, 65, 380);
+        const maxHz = safeNum(metrics?.pitchMaxHz, 65, 380);
+        const speakingDensity = safeNum(metrics?.speakingDensity, 0.2, 12);
+        const pauseRatio = safeNum(metrics?.pauseRatio, 0, 1);
+        const rangeLabel =
+          metrics?.pitchRangeLabel === 'Expressive' ||
+          metrics?.pitchRangeLabel === 'Balanced' ||
+          metrics?.pitchRangeLabel === 'Narrow'
+            ? metrics.pitchRangeLabel
+            : null;
+        const paceLabel =
+          metrics?.paceLabel === 'Fast' ||
+          metrics?.paceLabel === 'Moderate' ||
+          metrics?.paceLabel === 'Slow'
+            ? metrics.paceLabel
+            : null;
+        const energyLabel =
+          metrics?.energyLabel === 'Energetic' ||
+          metrics?.energyLabel === 'Balanced' ||
+          metrics?.energyLabel === 'Soft'
+            ? metrics.energyLabel
+            : null;
+
+        const metricsSummary = [
+          medianHz ? `Median pitch: ${Math.round(medianHz)} Hz` : null,
+          minHz && maxHz ? `Pitch range: ${Math.round(minHz)}–${Math.round(maxHz)} Hz (${rangeLabel ?? 'Balanced'})` : null,
+          paceLabel ? `Measured pace: ${paceLabel}${speakingDensity ? ` (${speakingDensity.toFixed(1)} syllables/sec)` : ''}` : null,
+          energyLabel ? `Vocal energy: ${energyLabel}` : null,
+          pauseRatio !== null ? `Pause ratio: ${Math.round(pauseRatio * 100)}%` : null,
+        ]
+          .filter(Boolean)
+          .join('; ');
+
         const ai = getStandardGenAIClient(req);
         const analysisInteraction = await withTimeout(
           (
@@ -2053,15 +2109,20 @@ async function startServer() {
               },
               {
                 type: 'text',
-                text: `Analyze this speaker's voice carefully so we can recreate a close vocal match using Gemini Voice Design TTS.
-Target language for generated speech: ${language === 'bn' ? 'Bengali (Bangla)' : 'English'}.
-Choose the SINGLE closest matching base voice from this exact catalog:
+                text: `You are a master voice director and acoustic engineer. Analyze this speaker's cleaned reference audio with extreme precision so Gemini 3.8 Flash TTS reproduces the closest possible match to their exact voice style, pitch, rhythm, and energy.
+Target synthesis language: ${language === 'bn' ? 'Bengali (Bangla — preserve Dhaka bn-BD or Kolkata bn-IN natural phrasing if heard)' : 'English (preserve natural accent cadence if heard)'}.
+${metricsSummary ? `Measured DSP acoustic telemetry from the clip: ${metricsSummary}.` : ''}
+
+Choose the SINGLE closest matching base voice by vocal tract resonance, brightness, warmth, and gender from this exact catalog:
 ${VOICE_MATCHING_CATALOG}
 
 Return JSON with:
-1. matchedBaseVoice: exact voice name from the catalog above (e.g., "Puck", "Sulafat").
+1. matchedBaseVoice: exact voice name from the catalog above (e.g., "Puck", "Sulafat", "Iapetus", "Erinome").
 2. gender: "Male" or "Female".
-3. personaDirection: a concise, vivid vocal direction (under 450 characters) capturing the speaker's pitch register, timbre/warmth, speaking speed, cadence, vocal energy, breathiness, and articulation style so TTS mimics their delivery.`,
+3. accentHint: short label (e.g., "Dhaka Bangla", "Kolkata Bangla", "Neutral English", "South Asian English").
+4. recommendedPitchOffset: integer from -6 to 6 adjusting the base voice pitch to match this speaker's exact register (0 if already matched).
+5. recommendedStability: integer from 25 to 90 matching the speaker's expressiveness (lower = more expressive pitch swings, higher = steadier news/doc cadence).
+6. personaDirection: a detailed, vivid vocal blueprint (under 750 characters) specifying exact pitch register, chest vs head resonance, warmth/brightness/rasp/breathiness, speaking tempo and syllable rhythm, pause timing before key words, sentence-ending intonation, consonant crispness, and emotional energy so TTS closely mirrors this exact speaker's delivery in both Bangla and English.`,
               },
             ],
             response_format: {
@@ -2072,6 +2133,9 @@ Return JSON with:
                 properties: {
                   matchedBaseVoice: { type: 'string' },
                   gender: { type: 'string' },
+                  accentHint: { type: 'string' },
+                  recommendedPitchOffset: { type: 'integer' },
+                  recommendedStability: { type: 'integer' },
                   personaDirection: { type: 'string' },
                 },
                 required: ['matchedBaseVoice', 'gender', 'personaDirection'],
@@ -2079,13 +2143,16 @@ Return JSON with:
             },
             store: false,
           }),
-          24000,
+          28000,
           'Voice match analysis timed out. Please try a shorter 10-20s sample.'
         );
 
         const parsed = parseJsonFromModelText<{
           matchedBaseVoice?: unknown;
           gender?: unknown;
+          accentHint?: unknown;
+          recommendedPitchOffset?: unknown;
+          recommendedStability?: unknown;
           personaDirection?: unknown;
         }>(analysisInteraction.output_text, {});
 
@@ -2099,10 +2166,34 @@ Return JSON with:
             ? 'Sulafat'
             : 'Puck';
 
+        const accentHint =
+          typeof parsed.accentHint === 'string' && parsed.accentHint.trim().length > 0
+            ? parsed.accentHint.trim().slice(0, 60)
+            : language === 'bn'
+              ? 'Natural Bangla'
+              : 'Natural English';
+
+        const rawPitchOffset =
+          typeof parsed.recommendedPitchOffset === 'number' &&
+          Number.isFinite(parsed.recommendedPitchOffset)
+            ? Math.max(-6, Math.min(6, Math.round(parsed.recommendedPitchOffset)))
+            : 0;
+
+        const defaultStability =
+          rangeLabel === 'Expressive' ? 45 : rangeLabel === 'Narrow' ? 78 : 62;
+        const rawStability =
+          typeof parsed.recommendedStability === 'number' &&
+          Number.isFinite(parsed.recommendedStability)
+            ? Math.max(25, Math.min(90, Math.round(parsed.recommendedStability)))
+            : defaultStability;
+
         const rawPersona =
           typeof parsed.personaDirection === 'string' && parsed.personaDirection.trim().length > 0
-            ? parsed.personaDirection.trim().slice(0, 500)
+            ? parsed.personaDirection.trim().slice(0, 820)
             : `Voice persona modeled after ${name}: expressive, natural pitch contour, crisp articulation, and engaging broadcast pacing.`;
+
+        const telemetrySuffix = metricsSummary ? ` Acoustic target: ${metricsSummary}.` : '';
+        const combinedPersona = `${rawPersona}${telemetrySuffix}`.slice(0, 900);
 
         const designId = `vdesign_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -2115,7 +2206,10 @@ Return JSON with:
             stored: true,
             cloneMode: 'free_design',
             baseVoiceName,
-            personaDirection: rawPersona,
+            accentHint,
+            recommendedPitchOffset: rawPitchOffset,
+            recommendedStability: rawStability,
+            personaDirection: combinedPersona,
           },
         });
         return;
@@ -2199,6 +2293,363 @@ Return JSON with:
       res.status(details.status).json({ error: details.message, code: details.code });
     }
   });
+
+  // SSRF-safe validation for user-supplied custom GPU cloning endpoints (Colab, Kaggle, Modal, RunPod, etc.)
+  function isPrivateOrReservedIp(rawIp: string): boolean {
+    const ip = rawIp.trim().toLowerCase();
+    if (ip.startsWith('::ffff:')) {
+      const mapped = ip.slice(7);
+      if (net.isIPv4(mapped)) return isPrivateOrReservedIp(mapped);
+    }
+
+    if (net.isIPv4(ip)) {
+      const parts = ip.split('.').map((p) => Number(p));
+      if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+        return true;
+      }
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a >= 224) return true;
+      return false;
+    }
+
+    if (net.isIPv6(ip)) {
+      if (ip === '::' || ip === '::1') return true;
+      if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
+      if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
+        return true;
+      }
+      if (ip.startsWith('ff')) return true;
+      return false;
+    }
+
+    return true;
+  }
+
+  async function validateExternalGpuUrl(rawUrl: unknown): Promise<string> {
+    if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+      throw new Error('Please enter a valid public HTTPS GPU server URL.');
+    }
+    const trimmed = rawUrl.trim().slice(0, 512);
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error('Invalid GPU server URL format. Example: https://your-gpu-app.modal.run');
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error('Only http:// or https:// GPU server URLs are supported.');
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error('Embedded credentials in the GPU URL are not allowed. Use the optional token field instead.');
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    if (
+      !hostname ||
+      hostname === 'localhost' ||
+      hostname.endsWith('.localhost') ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal') ||
+      hostname === 'metadata.google.internal'
+    ) {
+      throw new Error('Local or internal addresses cannot be reached. Use a public HTTPS tunnel or cloud GPU URL.');
+    }
+
+    if (net.isIP(hostname)) {
+      if (isPrivateOrReservedIp(hostname)) {
+        throw new Error('Private or loopback IP addresses are blocked. Use a public cloud GPU endpoint.');
+      }
+    } else {
+      let resolved: Array<{ address: string; family: number }>;
+      try {
+        resolved = await dns.lookup(hostname, { all: true, verbatim: true });
+      } catch {
+        throw new Error(`Could not resolve GPU server host "${hostname}". Check that your server is running and public.`);
+      }
+      if (!resolved || resolved.length === 0) {
+        throw new Error(`Could not resolve GPU server host "${hostname}".`);
+      }
+      for (const record of resolved) {
+        if (isPrivateOrReservedIp(record.address)) {
+          throw new Error('The GPU hostname resolved to a private address and was blocked.');
+        }
+      }
+    }
+
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  }
+
+  function sanitizeGpuBearerToken(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    return raw.trim().replace(/[^\x21-\x7E]/g, '').slice(0, 512);
+  }
+
+  // Test connectivity to a user-supplied custom zero-shot cloning GPU server (GET /health)
+  app.post('/api/gpu/test', requireGoogleAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const body = (req.body ?? {}) as { endpointUrl?: unknown; authToken?: unknown };
+    let baseUrl: string;
+    try {
+      baseUrl = await validateExternalGpuUrl(body.endpointUrl);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Invalid GPU server URL.',
+      });
+      return;
+    }
+
+    const authToken = sanitizeGpuBearerToken(body.authToken);
+    const headers: Record<string, string> = {
+      Accept: 'application/json, text/plain, */*',
+    };
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
+
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const targetUrl = `${baseUrl}/health`;
+      const upstream = await fetch(targetUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (!upstream.ok) {
+        res.status(502).json({
+          ok: false,
+          latencyMs,
+          error: `GPU server responded with HTTP ${upstream.status} at /health.`,
+        });
+        return;
+      }
+      const rawText = (await upstream.text().catch(() => '')).slice(0, 240);
+      let info = 'Connected and ready';
+      try {
+        const parsed = JSON.parse(rawText) as { model?: unknown; status?: unknown; engine?: unknown };
+        const label =
+          typeof parsed.model === 'string'
+            ? parsed.model
+            : typeof parsed.engine === 'string'
+              ? parsed.engine
+              : typeof parsed.status === 'string'
+                ? parsed.status
+                : '';
+        if (label) info = label.slice(0, 80);
+      } catch {
+        if (rawText.trim()) info = rawText.trim().slice(0, 80);
+      }
+      res.json({ ok: true, latencyMs, info });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Connection timed out after 12s. Make sure your GPU server is awake and publicly reachable.'
+          : err instanceof Error
+            ? `Could not reach GPU server: ${err.message}`
+            : 'Could not reach GPU server.';
+      res.status(502).json({ ok: false, error: msg });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  // Synthesize speech via a user-supplied custom zero-shot cloning GPU server (POST /synthesize)
+  app.post(
+    '/api/tts/custom-gpu',
+    requireGoogleAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const body = (req.body ?? {}) as {
+        endpointUrl?: unknown;
+        authToken?: unknown;
+        text?: unknown;
+        language?: unknown;
+        referenceAudioBase64?: unknown;
+        referenceText?: unknown;
+        speed?: unknown;
+        pitch?: unknown;
+        voiceName?: unknown;
+      };
+
+      let baseUrl: string;
+      try {
+        baseUrl = await validateExternalGpuUrl(body.endpointUrl);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid GPU server URL.',
+        });
+        return;
+      }
+
+      const rawScript = typeof body.text === 'string' ? body.text.trim() : '';
+      const cleanText = stripInlineTagsKeepLines(rawScript).trim();
+      if (!cleanText) {
+        res.status(400).json({ error: 'Enter spoken script text before generating.' });
+        return;
+      }
+      if (cleanText.length > 6000) {
+        res.status(400).json({
+          error: 'Script is too long for a single take (maximum 6,000 characters).',
+        });
+        return;
+      }
+
+      const referenceAudioBase64 =
+        typeof body.referenceAudioBase64 === 'string' ? body.referenceAudioBase64.trim() : '';
+      if (!referenceAudioBase64 || referenceAudioBase64.length > 12 * 1024 * 1024) {
+        res.status(400).json({
+          error: 'Valid reference voice audio (cleaned 24kHz WAV) is required for custom GPU cloning.',
+        });
+        return;
+      }
+
+      const language = body.language === 'en' ? 'en' : 'bn';
+      const referenceText =
+        typeof body.referenceText === 'string' ? body.referenceText.trim().slice(0, 1200) : '';
+      const speed =
+        typeof body.speed === 'number' && Number.isFinite(body.speed)
+          ? Math.max(0.5, Math.min(3, body.speed))
+          : 1;
+      const pitch =
+        typeof body.pitch === 'number' && Number.isFinite(body.pitch)
+          ? Math.max(-10, Math.min(10, Math.round(body.pitch)))
+          : 0;
+      const voiceName =
+        typeof body.voiceName === 'string' ? body.voiceName.trim().slice(0, 60) : 'Custom Clone';
+
+      const authToken = sanitizeGpuBearerToken(body.authToken);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'audio/wav, audio/mpeg, application/json',
+      };
+      if (authToken) {
+        headers.Authorization = `Bearer ${authToken}`;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 115000);
+      const maxResponseBytes = 28 * 1024 * 1024;
+
+      try {
+        const upstream = await fetch(`${baseUrl}/synthesize`, {
+          method: 'POST',
+          headers,
+          redirect: 'error',
+          signal: controller.signal,
+          body: JSON.stringify({
+            text: cleanText,
+            language,
+            referenceAudioBase64,
+            referenceText,
+            speed,
+            pitch,
+            voiceName,
+          }),
+        });
+
+        if (!upstream.ok) {
+          const errSnippet = (await upstream.text().catch(() => '')).slice(0, 320);
+          res.status(502).json({
+            error: `Custom GPU server returned HTTP ${upstream.status}${errSnippet ? `: ${errSnippet}` : ''}`,
+          });
+          return;
+        }
+
+        const contentLength = Number(upstream.headers.get('content-length') || 0);
+        if (contentLength > maxResponseBytes) {
+          res.status(502).json({
+            error: 'Custom GPU server audio response exceeded the 28 MB safety limit.',
+          });
+          return;
+        }
+
+        const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+        let audioBase64 = '';
+        let mimeType = 'audio/wav';
+
+        if (contentType.includes('application/json')) {
+          const jsonText = await upstream.text();
+          if (jsonText.length > maxResponseBytes * 1.45) {
+            res.status(502).json({
+              error: 'Custom GPU JSON audio payload exceeded the safety limit.',
+            });
+            return;
+          }
+          const parsed = JSON.parse(jsonText) as {
+            audioBase64?: unknown;
+            audio_base64?: unknown;
+            mimeType?: unknown;
+            mime_type?: unknown;
+            error?: unknown;
+          };
+          if (typeof parsed.error === 'string' && parsed.error.trim()) {
+            res.status(502).json({ error: `Custom GPU error: ${parsed.error.trim().slice(0, 300)}` });
+            return;
+          }
+          audioBase64 =
+            typeof parsed.audioBase64 === 'string'
+              ? parsed.audioBase64.trim()
+              : typeof parsed.audio_base64 === 'string'
+                ? parsed.audio_base64.trim()
+                : '';
+          mimeType =
+            typeof parsed.mimeType === 'string'
+              ? parsed.mimeType
+              : typeof parsed.mime_type === 'string'
+                ? parsed.mime_type
+                : 'audio/wav';
+        } else {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          if (buf.byteLength === 0) {
+            res.status(502).json({ error: 'Custom GPU server returned empty audio bytes.' });
+            return;
+          }
+          if (buf.byteLength > maxResponseBytes) {
+            res.status(502).json({
+              error: 'Custom GPU audio response exceeded the 28 MB safety limit.',
+            });
+            return;
+          }
+          audioBase64 = buf.toString('base64');
+          mimeType = contentType.startsWith('audio/') ? contentType.split(';')[0] : 'audio/wav';
+        }
+
+        if (!audioBase64) {
+          res.status(502).json({
+            error: 'Custom GPU server did not return valid audio data. Expected audio/wav bytes or { audioBase64 } JSON.',
+          });
+          return;
+        }
+
+        const actualDurationSec = measureAudioDurationSeconds(audioBase64, mimeType);
+        res.json({
+          audioBase64,
+          mimeType,
+          model: 'custom-gpu-clone',
+          actualDurationSec,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.name === 'AbortError'
+            ? 'Custom GPU synthesis timed out after 115s. Try shorter text or check GPU load.'
+            : err instanceof Error
+              ? `Custom GPU synthesis failed: ${err.message}`
+              : 'Custom GPU synthesis failed.';
+        res.status(502).json({ error: msg });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  );
 
   // Delete a stored cloned voice from Gemini Voices API (requires user's own key for remote delete)
   app.delete('/api/voices/:id', requireGoogleAuth, async (req: AuthenticatedRequest, res: Response) => {

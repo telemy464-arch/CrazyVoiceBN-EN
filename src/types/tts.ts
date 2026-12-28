@@ -267,6 +267,7 @@ export interface VoiceClip {
   wavBlob: Blob;
   wavUrl: string;
   mp3Blob?: Blob;
+  mp3Cache?: Record<string, Blob>;
   durationSec: number;
   waveformPeaks: number[];
   srtText: string;
@@ -857,4 +858,54 @@ Speaker 2: Ready to test the next script? Hit generate and listen!`,
   },
 };
 
-export const PLAYBACK_SPEEDS = [0.75, 1, 1.15, 1.25, 1.5] as const;
+export const MIN_PLAYBACK_SPEED = 0.5;
+export const MAX_PLAYBACK_SPEED = 3.0;
+export const PLAYBACK_SPEED_STEP = 0.005;
+
+export const PLAYBACK_SPEED_PRESETS = [
+  0.5,
+  0.75,
+  1,
+  1.1,
+  1.12,
+  1.125,
+  1.15,
+  1.25,
+  1.35,
+  1.5,
+  2,
+  3,
+] as const;
+
+export const PLAYBACK_SPEEDS = PLAYBACK_SPEED_PRESETS;
+
+export function clampPlaybackSpeed(speed: number): number {
+  if (!Number.isFinite(speed)) return 1;
+  const clamped = Math.max(MIN_PLAYBACK_SPEED, Math.min(MAX_PLAYBACK_SPEED, speed));
+  return Math.round(clamped * 1000) / 1000;
+}
+
+export function isDefaultPlaybackSpeed(speed: number): boolean {
+  return Math.abs(clampPlaybackSpeed(speed) - 1) < 0.001;
+}
+
+export function formatPlaybackSpeed(speed: number): string {
+  const safe = clampPlaybackSpeed(speed);
+  if (Math.abs(safe - Math.round(safe)) < 0.0005) {
+    return `${Math.round(safe)}x`;
+  }
+  if (Math.abs(safe - 1.1) < 0.0005) {
+    return '1.10x';
+  }
+  const fixed3 = safe.toFixed(3);
+  const trimmed = fixed3.replace(/0+$/, '');
+  return `${trimmed}x`;
+}
+
+export function getPlaybackSpeedLabel(speed: number): string {
+  const safe = clampPlaybackSpeed(speed);
+  if (safe < 0.995) return 'Slow';
+  if (safe <= 1.005) return 'Normal';
+  if (safe < 1.8) return 'Fast';
+  return 'Turbo';
+}

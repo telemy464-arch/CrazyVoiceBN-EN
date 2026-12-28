@@ -1,13 +1,19 @@
 import React from 'react';
 import { Captions, Download, FileJson, History, Loader2, Play, Trash2, Volume2 } from 'lucide-react';
-import type { VoiceClip } from '../types/tts';
+import {
+  formatPlaybackSpeed,
+  isDefaultPlaybackSpeed,
+  type VoiceClip,
+} from '../types/tts';
 import { formatClockTime, formatTimecode } from '../utils/audioExport';
 
 interface SessionHistoryListProps {
   clips: VoiceClip[];
   activeClipId: string | null;
   isActiveClipPlaying: boolean;
+  playbackSpeed: number;
   encodingMp3Id: string | null;
+  encodingWavId: string | null;
   onSelectClip: (clipId: string) => void;
   onDownloadMp3: (clipId: string) => void;
   onDownloadWav: (clipId: string) => void;
@@ -21,7 +27,9 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
   clips,
   activeClipId,
   isActiveClipPlaying,
+  playbackSpeed,
   encodingMp3Id,
+  encodingWavId,
   onSelectClip,
   onDownloadMp3,
   onDownloadWav,
@@ -30,6 +38,8 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
   onRemoveClip,
   onClearHistory,
 }) => {
+  const isDefaultSpeed = isDefaultPlaybackSpeed(playbackSpeed);
+  const speedDisplay = formatPlaybackSpeed(playbackSpeed);
   return (
     <section
       id="session-history"
@@ -71,6 +81,7 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
           {clips.map((clip) => {
             const isActive = clip.id === activeClipId;
             const isEncoding = encodingMp3Id === clip.id;
+            const isEncodingWav = encodingWavId === clip.id;
 
             return (
               <li
@@ -118,7 +129,10 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
                             ·
                           </span>
                           <span className="font-mono tabular-nums text-[#94A3B8] whitespace-nowrap">
-                            {formatTimecode(clip.durationSec)}
+                            {formatTimecode(clip.durationSec / playbackSpeed)}
+                            {!isDefaultSpeed && (
+                              <span className="text-amber-400"> ({speedDisplay})</span>
+                            )}
                           </span>
                           <span aria-hidden="true" className="text-[#475569]">
                             ·
@@ -165,7 +179,7 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
                     <div className="mt-2.5 flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        disabled={isEncoding}
+                        disabled={isEncoding || isEncodingWav}
                         onClick={() => onDownloadMp3(clip.id)}
                         className="min-h-[38px] px-3 rounded-lg bg-[#0D1016] hover:bg-[#222836] active:scale-[0.98] disabled:opacity-50 border border-[#262C3A] text-xs font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
                       >
@@ -184,11 +198,21 @@ export const SessionHistoryList: React.FC<SessionHistoryListProps> = ({
 
                       <button
                         type="button"
+                        disabled={isEncodingWav || isEncoding}
                         onClick={() => onDownloadWav(clip.id)}
-                        className="min-h-[38px] px-3 rounded-lg bg-[#0D1016] hover:bg-[#222836] active:scale-[0.98] border border-[#262C3A] text-xs font-medium text-[#CBD5E1] inline-flex items-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+                        className="min-h-[38px] px-3 rounded-lg bg-[#0D1016] hover:bg-[#222836] active:scale-[0.98] disabled:opacity-50 border border-[#262C3A] text-xs font-medium text-[#CBD5E1] inline-flex items-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
                       >
-                        <Download className="w-3.5 h-3.5 text-[#94A3B8]" />
-                        <span>.WAV</span>
+                        {isEncodingWav ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                            <span>WAV…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-3.5 h-3.5 text-[#94A3B8]" />
+                            <span>.WAV</span>
+                          </>
+                        )}
                       </button>
 
                       {clip.srtText.trim().length > 0 && (

@@ -4,12 +4,22 @@ import {
   Captions,
   Download,
   FileJson,
+  Gauge,
   Loader2,
   Pause,
   Play,
   RotateCcw,
 } from 'lucide-react';
-import { PLAYBACK_SPEEDS, type VoiceClip } from '../types/tts';
+import {
+  formatPlaybackSpeed,
+  getPlaybackSpeedLabel,
+  isDefaultPlaybackSpeed,
+  MAX_PLAYBACK_SPEED,
+  MIN_PLAYBACK_SPEED,
+  PLAYBACK_SPEED_PRESETS,
+  PLAYBACK_SPEED_STEP,
+  type VoiceClip,
+} from '../types/tts';
 import { formatTimecode } from '../utils/audioExport';
 
 interface SeekRequest {
@@ -17,12 +27,30 @@ interface SeekRequest {
   nonce: number;
 }
 
+type PitchAwareAudioElement = HTMLAudioElement & {
+  preservesPitch: boolean;
+  mozPreservesPitch?: boolean;
+  webkitPreservesPitch?: boolean;
+};
+
+function applyNaturalPitchPlayback(audio: HTMLAudioElement, speed: number): void {
+  const el = audio as PitchAwareAudioElement;
+  if ('preservesPitch' in el) el.preservesPitch = true;
+  if ('mozPreservesPitch' in el) el.mozPreservesPitch = true;
+  if ('webkitPreservesPitch' in el) el.webkitPreservesPitch = true;
+  el.playbackRate = speed;
+}
+
 interface WaveformPlayerProps {
   clip: VoiceClip | null;
   autoPlayNonce: number;
   seekRequest?: SeekRequest | null;
   isGenerating: boolean;
+  playbackSpeed: number;
+  onChangePlaybackSpeed: (speed: number) => void;
+  onResetPlaybackSpeed: () => void;
   encodingMp3Id: string | null;
+  encodingWavId: string | null;
   onDownloadMp3: (clipId: string) => void;
   onDownloadWav: (clipId: string) => void;
   onDownloadSrt: (clipId: string) => void;
@@ -36,7 +64,11 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
   autoPlayNonce,
   seekRequest,
   isGenerating,
+  playbackSpeed,
+  onChangePlaybackSpeed,
+  onResetPlaybackSpeed,
   encodingMp3Id,
+  encodingWavId,
   onDownloadMp3,
   onDownloadWav,
   onDownloadSrt,
@@ -52,7 +84,6 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
-  const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [hoverProgress, setHoverProgress] = useState<number | null>(null);
   const [canvasWidth, setCanvasWidth] = useState<number>(320);
 
@@ -107,7 +138,7 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     }
 
     audio.src = clip.wavUrl;
-    audio.playbackRate = playbackRate;
+    applyNaturalPitchPlayback(audio, playbackSpeed);
     setCurrentTime(0);
     setDuration(clip.durationSec);
 
@@ -129,7 +160,7 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
     const clamped = Math.max(0, Math.min(effectiveDuration || clip.durationSec, seekRequest.timeSec));
     audio.currentTime = clamped;
     setCurrentTime(clamped);
-    audio.playbackRate = playbackRate;
+    applyNaturalPitchPlayback(audio, playbackSpeed);
     audio.play().catch(() => {
       setIsPlaying(false);
     });
@@ -138,9 +169,9 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
 
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.playbackRate = playbackRate;
+      applyNaturalPitchPlayback(audioRef.current, playbackSpeed);
     }
-  }, [playbackRate]);
+  }, [playbackSpeed]);
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -220,25 +251,25 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
       if (effectiveDuration > 0 && audio.currentTime >= effectiveDuration - 0.05) {
         audio.currentTime = 0;
       }
-      audio.playbackRate = playbackRate;
+      applyNaturalPitchPlayback(audio, playbackSpeed);
       audio.play().catch(() => {
         setIsPlaying(false);
       });
     } else {
       audio.pause();
     }
-  }, [clip, effectiveDuration, playbackRate]);
+  }, [clip, effectiveDuration, playbackSpeed]);
 
   const replayFromStart = useCallback(() => {
     const audio = audioRef.current;
     if (!audio || !clip) return;
     audio.currentTime = 0;
     setCurrentTime(0);
-    audio.playbackRate = playbackRate;
+    applyNaturalPitchPlayback(audio, playbackSpeed);
     audio.play().catch(() => {
       setIsPlaying(false);
     });
-  }, [clip, playbackRate]);
+  }, [clip, playbackSpeed]);
 
   const seekByClientX = useCallback(
     (clientX: number) => {
@@ -285,8 +316,14 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
   };
 
   const isEncodingCurrentMp3 = clip !== null && encodingMp3Id === clip.id;
+  const isEncodingCurrentWav = clip !== null && encodingWavId === clip.id;
   const hasSrt = Boolean(clip && clip.srtText.trim().length > 0);
   const hasCues = Boolean(clip && clip.srtCues.length > 0);
+  const isDefaultSpeed = isDefaultPlaybackSpeed(playbackSpeed);
+  const speedDisplay = formatPlaybackSpeed(playbackSpeed);
+  const speedLabel = getPlaybackSpeedLabel(playbackSpeed);
+  const scaledCurrentTime = currentTime / playbackSpeed;
+  const scaledDuration = effectiveDuration / playbackSpeed;
 
   return (
     <section
@@ -340,10 +377,17 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           )}
         </div>
 
-        <div className="font-mono text-xs tabular-nums text-[#CBD5E1] shrink-0 whitespace-nowrap">
-          {formatTimecode(currentTime)}{' '}
-          <span className="text-[#475569]">/</span>{' '}
-          <span className="text-[#94A3B8]">{formatTimecode(effectiveDuration)}</span>
+        <div className="font-mono text-xs tabular-nums text-[#CBD5E1] shrink-0 whitespace-nowrap text-right">
+          <div>
+            {formatTimecode(scaledCurrentTime)}{' '}
+            <span className="text-[#475569]">/</span>{' '}
+            <span className="text-[#94A3B8]">{formatTimecode(scaledDuration)}</span>
+          </div>
+          {!isDefaultSpeed && effectiveDuration > 0 && (
+            <div className="text-[11px] text-[#64748B]">
+              {speedDisplay} · 1x {formatTimecode(effectiveDuration)}
+            </div>
+          )}
         </div>
       </div>
 
@@ -432,8 +476,8 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
         </div>
       )}
 
-      {/* Transport + Playback Speed Row */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+      {/* Transport Row */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -467,37 +511,113 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           </button>
         </div>
 
-        {/* Playback Speed Segmented Selector */}
+        <div className="text-xs text-[#94A3B8] font-mono tabular-nums text-right">
+          <span className={isDefaultSpeed ? 'text-[#CBD5E1]' : 'text-amber-400 font-semibold'}>
+            {speedDisplay}
+          </span>
+          <span aria-hidden="true" className="mx-1.5 text-[#475569]">
+            ·
+          </span>
+          <span>{speedLabel}</span>
+          <span aria-hidden="true" className="mx-1.5 text-[#475569]">
+            ·
+          </span>
+          <span className="font-sans">Natural pitch</span>
+        </div>
+      </div>
+
+      {/* Precision Speed & Tempo Control Deck (0.5x to 3.0x) */}
+      <div className="mt-3.5 rounded-xl bg-[#0D1016] border border-[#222836] p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label
+            htmlFor="playback-speed-slider"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#CBD5E1]"
+          >
+            <Gauge className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>Speed &amp; Tempo</span>
+          </label>
+
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs tabular-nums text-amber-400 whitespace-nowrap">
+              {speedDisplay}
+              {effectiveDuration > 0 && !isDefaultSpeed
+                ? ` · ${formatTimecode(scaledDuration)}`
+                : ''}
+            </span>
+            {!isDefaultSpeed && (
+              <button
+                type="button"
+                onClick={onResetPlaybackSpeed}
+                className="min-h-[30px] px-2 rounded-md bg-[#13161D] hover:bg-[#1E2432] border border-[#262C3A] text-[11px] font-medium text-[#CBD5E1] hover:text-amber-400 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+              >
+                Reset 1x
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <input
+            id="playback-speed-slider"
+            type="range"
+            min={MIN_PLAYBACK_SPEED}
+            max={MAX_PLAYBACK_SPEED}
+            step={PLAYBACK_SPEED_STEP}
+            value={playbackSpeed}
+            onChange={(e) => {
+              const next = Number(e.target.value);
+              if (Number.isFinite(next)) {
+                onChangePlaybackSpeed(next);
+              }
+            }}
+            aria-valuetext={`${speedDisplay} (${speedLabel})`}
+            className="w-full h-2 rounded-lg bg-[#1A1E28] accent-amber-500 cursor-pointer"
+          />
+          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#64748B]">
+            <span>0.5x Slow</span>
+            <span>1x</span>
+            <span>1.5x</span>
+            <span>3x Turbo</span>
+          </div>
+        </div>
+
+        {/* 12 Quick Speed Presets (Slow, Normal, Fine Fast, Turbo) */}
         <div
           role="group"
-          aria-label="Playback speed"
-          className="inline-flex items-center p-1 rounded-xl bg-[#0D1016] border border-[#222836]"
+          aria-label="Quick playback speed presets"
+          className="grid grid-cols-4 gap-1.5"
         >
-          {PLAYBACK_SPEEDS.map((speed) => {
-            const active = playbackRate === speed;
+          {PLAYBACK_SPEED_PRESETS.map((preset) => {
+            const active = Math.abs(playbackSpeed - preset) < 0.001;
+            const presetLabel = formatPlaybackSpeed(preset);
             return (
               <button
-                key={speed}
+                key={preset}
                 type="button"
-                onClick={() => setPlaybackRate(speed)}
-                className={`min-h-[36px] px-2.5 rounded-lg font-mono text-xs tabular-nums transition-colors duration-150 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                aria-pressed={active}
+                onClick={() => onChangePlaybackSpeed(preset)}
+                className={`min-h-[40px] px-2 rounded-lg font-mono text-xs tabular-nums border transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.97] whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400 ${
                   active
-                    ? 'bg-[#1E2432] text-amber-400 font-semibold'
-                    : 'text-[#94A3B8] hover:text-[#F3F5F8]'
+                    ? 'bg-amber-500/15 border-amber-500/70 text-amber-400 font-semibold'
+                    : 'bg-[#13161D] border-[#222836] text-[#94A3B8] hover:text-[#F3F5F8] hover:border-[#323B4F]'
                 }`}
               >
-                {speed}x
+                {presetLabel}
               </button>
             );
           })}
         </div>
+
+        <p className="text-[11px] text-[#64748B] leading-snug">
+          Applies to live preview, exported MP3/WAV, SRT &amp; timestamp.json with natural pitch.
+        </p>
       </div>
 
       {/* Direct MP3, WAV, SRT & timestamp.json Export Grid */}
       <div className="mt-4 pt-3.5 border-t border-[#222836] grid grid-cols-2 gap-2">
         <button
           type="button"
-          disabled={!clip || isEncodingCurrentMp3}
+          disabled={!clip || isEncodingCurrentMp3 || isEncodingCurrentWav}
           onClick={() => clip && onDownloadMp3(clip.id)}
           className="min-h-[44px] px-3 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
         >
@@ -509,19 +629,28 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           ) : (
             <>
               <Download className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>Save MP3</span>
+              <span>{isDefaultSpeed ? 'Save MP3' : `Save MP3 (${speedDisplay})`}</span>
             </>
           )}
         </button>
 
         <button
           type="button"
-          disabled={!clip}
+          disabled={!clip || isEncodingCurrentWav || isEncodingCurrentMp3}
           onClick={() => clip && onDownloadWav(clip.id)}
           className="min-h-[44px] px-3 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
         >
-          <Download className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
-          <span>Save WAV</span>
+          {isEncodingCurrentWav ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
+              <span>WAV…</span>
+            </>
+          ) : (
+            <>
+              <Download className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+              <span>{isDefaultSpeed ? 'Save WAV' : `Save WAV (${speedDisplay})`}</span>
+            </>
+          )}
         </button>
 
         <button
@@ -531,7 +660,7 @@ export const WaveformPlayer: React.FC<WaveformPlayerProps> = ({
           className="min-h-[44px] px-3 rounded-xl bg-[#1A1E28] hover:bg-[#232938] active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed border border-[#2B3345] text-[#F3F5F8] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-[background-color,transform] duration-150 whitespace-nowrap focus-visible:outline-2 focus-visible:outline-amber-400"
         >
           <Captions className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-          <span>Save SRT</span>
+          <span>{isDefaultSpeed ? 'Save SRT' : `Save SRT (${speedDisplay})`}</span>
         </button>
 
         <button

@@ -96,7 +96,11 @@ export const TtsStudio: React.FC = () => {
     activeClip,
     activeClipId,
     autoPlayNonce,
+    playbackSpeed,
+    setPlaybackSpeed,
+    resetPlaybackSpeed,
     encodingMp3Id,
+    encodingWavId,
     generateVoice,
     selectClip,
     downloadClipWav,
@@ -1692,7 +1696,11 @@ export const TtsStudio: React.FC = () => {
               autoPlayNonce={autoPlayNonce}
               seekRequest={seekRequest}
               isGenerating={isGenerating}
+              playbackSpeed={playbackSpeed}
+              onChangePlaybackSpeed={setPlaybackSpeed}
+              onResetPlaybackSpeed={resetPlaybackSpeed}
               encodingMp3Id={encodingMp3Id}
+              encodingWavId={encodingWavId}
               onDownloadMp3={downloadClipMp3}
               onDownloadWav={downloadClipWav}
               onDownloadSrt={downloadClipSrt}
@@ -1704,6 +1712,7 @@ export const TtsStudio: React.FC = () => {
             <SrtStudioPanel
               clip={activeClip}
               currentTime={playbackTimeSec}
+              playbackSpeed={playbackSpeed}
               globalSrtSettings={srtSettings}
               onUpdateGlobalSettings={setSrtSettings}
               onRegenerateSrt={regenerateClipSrt}
@@ -1723,7 +1732,9 @@ export const TtsStudio: React.FC = () => {
               clips={history}
               activeClipId={activeClipId}
               isActiveClipPlaying={isActiveClipPlaying}
+              playbackSpeed={playbackSpeed}
               encodingMp3Id={encodingMp3Id}
+              encodingWavId={encodingWavId}
               onSelectClip={(id) => selectClip(id, true)}
               onDownloadMp3={downloadClipMp3}
               onDownloadWav={downloadClipWav}

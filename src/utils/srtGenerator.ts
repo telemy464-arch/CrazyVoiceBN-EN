@@ -1,12 +1,15 @@
-import type {
-  FlatTimestampWord,
-  LanguageId,
-  SrtCue,
-  SrtSettings,
-  TimestampJsonPayload,
-  TimestampSegment,
-  TimestampWord,
-  VoiceMode,
+import {
+  clampPlaybackSpeed,
+  formatPlaybackSpeed,
+  isDefaultPlaybackSpeed,
+  type FlatTimestampWord,
+  type LanguageId,
+  type SrtCue,
+  type SrtSettings,
+  type TimestampJsonPayload,
+  type TimestampSegment,
+  type TimestampWord,
+  type VoiceMode,
 } from '../types/tts';
 
 const SPEAKER_PREFIX_REGEX =
@@ -352,9 +355,38 @@ export function parseSrtText(rawSrt: string): SrtCue[] {
   return cues;
 }
 
-export function buildSrtFilename(takeNumber: number, language: LanguageId): string {
+export function scaleCuesForSpeed(cues: SrtCue[], rawSpeed = 1): SrtCue[] {
+  const speed = clampPlaybackSpeed(rawSpeed);
+  if (cues.length === 0 || isDefaultPlaybackSpeed(speed)) {
+    return cues;
+  }
+
+  let prevEnd = 0;
+  return cues.map((cue, idx) => {
+    const rawStart = roundSec3(Math.max(0, cue.startSec / speed));
+    const startSec = idx === 0 ? rawStart : Math.max(prevEnd, rawStart);
+    const rawEnd = roundSec3(Math.max(0, cue.endSec / speed));
+    const endSec = roundSec3(Math.max(startSec + 0.05, rawEnd));
+    prevEnd = endSec;
+    return {
+      ...cue,
+      index: idx + 1,
+      startSec,
+      endSec,
+    };
+  });
+}
+
+export function buildSrtFilename(
+  takeNumber: number,
+  language: LanguageId,
+  speed = 1
+): string {
   const padded = String(takeNumber).padStart(2, '0');
-  return `voiceover-take-${padded}-${language}.srt`;
+  const speedSuffix = isDefaultPlaybackSpeed(speed)
+    ? ''
+    : `-${formatPlaybackSpeed(speed)}`;
+  return `voiceover-take-${padded}-${language}${speedSuffix}.srt`;
 }
 
 function roundSec3(value: number): number {

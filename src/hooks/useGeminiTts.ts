@@ -11,9 +11,12 @@ import { useAuth } from '../contexts/AuthContext';
 import { useAutoUpdateBusy } from '../contexts/AutoUpdateContext';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  clampPlaybackSpeed,
   DEFAULT_SRT_SETTINGS,
   DEFAULT_VOICE_PARAMETERS,
   findVoicePreset,
+  formatPlaybackSpeed,
+  isDefaultPlaybackSpeed,
   isFreeDesignVoiceId,
   LANGUAGE_OPTIONS,
   SAMPLE_SCRIPTS,
@@ -37,6 +40,7 @@ import {
 import {
   base64ToWavAudio,
   buildClipFilename,
+  buildSpeedAdjustedWavBlob,
   encodeWavBlobToMp3,
   extractWaveformAndDuration,
   parseWavBuffer,
@@ -48,6 +52,7 @@ import {
   buildTimestampJsonData,
   buildTimestampJsonFilename,
   parseSrtText,
+  scaleCuesForSpeed,
   serializeSrt,
   serializeTimestampJson,
   stripInlineEmotionTags,
@@ -172,10 +177,14 @@ export interface UseGeminiTtsReturn {
   activeClip: VoiceClip | null;
   activeClipId: string | null;
   autoPlayNonce: number;
+  playbackSpeed: number;
+  setPlaybackSpeed: (speed: number) => void;
+  resetPlaybackSpeed: () => void;
   encodingMp3Id: string | null;
+  encodingWavId: string | null;
   generateVoice: () => Promise<void>;
   selectClip: (clipId: string, shouldAutoPlay?: boolean) => void;
-  downloadClipWav: (clipId: string) => void;
+  downloadClipWav: (clipId: string) => Promise<void>;
   downloadClipMp3: (clipId: string) => Promise<void>;
   downloadClipSrt: (clipId: string) => void;
   downloadClipTimestampJson: (clipId: string) => void;
@@ -261,7 +270,9 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   const [history, setHistory] = useState<VoiceClip[]>([]);
   const [activeClipId, setActiveClipId] = useState<string | null>(null);
   const [autoPlayNonce, setAutoPlayNonce] = useState<number>(0);
+  const [playbackSpeed, setPlaybackSpeedState] = useState<number>(1);
   const [encodingMp3Id, setEncodingMp3Id] = useState<string | null>(null);
+  const [encodingWavId, setEncodingWavId] = useState<string | null>(null);
   const [customApiKey, setCustomApiKeyState] = useState<string>(() =>
     readStoredCustomApiKey(user?.uid)
   );
@@ -1092,6 +1103,14 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     saveTakeMetadataToFirestore,
   ]);
 
+  const setPlaybackSpeed = useCallback((nextSpeed: number) => {
+    setPlaybackSpeedState(clampPlaybackSpeed(nextSpeed));
+  }, []);
+
+  const resetPlaybackSpeed = useCallback(() => {
+    setPlaybackSpeedState(1);
+  }, []);
+
   const selectClip = useCallback((clipId: string, shouldAutoPlay = true) => {
     setActiveClipId(clipId);
     if (shouldAutoPlay) {
@@ -1100,15 +1119,38 @@ export function useGeminiTts(): UseGeminiTtsReturn {
   }, []);
 
   const downloadClipWav = useCallback(
-    (clipId: string) => {
+    async (clipId: string) => {
       const target = history.find((item) => item.id === clipId);
       if (!target) return;
-      triggerFileDownload(
-        target.wavBlob,
-        buildClipFilename(target.takeNumber, target.language, 'wav')
-      );
+
+      const speed = clampPlaybackSpeed(playbackSpeed);
+      if (isDefaultPlaybackSpeed(speed)) {
+        triggerFileDownload(
+          target.wavBlob,
+          buildClipFilename(target.takeNumber, target.language, 'wav', 1)
+        );
+        return;
+      }
+
+      setEncodingWavId(clipId);
+      try {
+        await new Promise((resolve) => window.setTimeout(resolve, 20));
+        const stretchedWav = await buildSpeedAdjustedWavBlob(target.wavBlob, speed);
+        triggerFileDownload(
+          stretchedWav,
+          buildClipFilename(target.takeNumber, target.language, 'wav', speed)
+        );
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? `WAV speed processing failed: ${err.message}`
+            : 'WAV speed processing failed. Try resetting speed to 1x.';
+        setError(message);
+      } finally {
+        setEncodingWavId((current) => (current === clipId ? null : current));
+      }
     },
-    [history]
+    [history, playbackSpeed]
   );
 
   const downloadClipMp3 = useCallback(
@@ -1116,10 +1158,15 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       const target = history.find((item) => item.id === clipId);
       if (!target) return;
 
-      if (target.mp3Blob) {
+      const speed = clampPlaybackSpeed(playbackSpeed);
+      const speedKey = formatPlaybackSpeed(speed);
+      const cached =
+        target.mp3Cache?.[speedKey] ?? (isDefaultPlaybackSpeed(speed) ? target.mp3Blob : undefined);
+
+      if (cached) {
         triggerFileDownload(
-          target.mp3Blob,
-          buildClipFilename(target.takeNumber, target.language, 'mp3')
+          cached,
+          buildClipFilename(target.takeNumber, target.language, 'mp3', speed)
         );
         return;
       }
@@ -1127,13 +1174,24 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       setEncodingMp3Id(clipId);
       try {
         await new Promise((resolve) => window.setTimeout(resolve, 20));
-        const mp3Blob = await encodeWavBlobToMp3(target.wavBlob, 128);
+        const mp3Blob = await encodeWavBlobToMp3(target.wavBlob, 128, speed);
         setHistory((prev) =>
-          prev.map((clip) => (clip.id === clipId ? { ...clip, mp3Blob } : clip))
+          prev.map((clip) =>
+            clip.id === clipId
+              ? {
+                  ...clip,
+                  mp3Blob: isDefaultPlaybackSpeed(speed) ? mp3Blob : clip.mp3Blob,
+                  mp3Cache: {
+                    ...(clip.mp3Cache ?? {}),
+                    [speedKey]: mp3Blob,
+                  },
+                }
+              : clip
+          )
         );
         triggerFileDownload(
           mp3Blob,
-          buildClipFilename(target.takeNumber, target.language, 'mp3')
+          buildClipFilename(target.takeNumber, target.language, 'mp3', speed)
         );
       } catch (err) {
         const message =
@@ -1145,22 +1203,35 @@ export function useGeminiTts(): UseGeminiTtsReturn {
         setEncodingMp3Id((current) => (current === clipId ? null : current));
       }
     },
-    [history]
+    [history, playbackSpeed]
   );
 
   const downloadClipSrt = useCallback(
     (clipId: string) => {
       const target = history.find((item) => item.id === clipId);
-      if (!target || !target.srtText.trim()) return;
-      const srtBlob = new Blob([target.srtText], {
+      if (!target) return;
+      const effectiveCues =
+        target.srtCues.length > 0
+          ? target.srtCues
+          : target.srtText.trim().length > 0
+            ? parseSrtText(target.srtText)
+            : [];
+      if (effectiveCues.length === 0) return;
+
+      const speed = clampPlaybackSpeed(playbackSpeed);
+      const scaledText = isDefaultPlaybackSpeed(speed) && target.srtText.trim()
+        ? target.srtText
+        : serializeSrt(scaleCuesForSpeed(effectiveCues, speed));
+
+      const srtBlob = new Blob([scaledText], {
         type: 'text/plain;charset=utf-8',
       });
       triggerFileDownload(
         srtBlob,
-        buildSrtFilename(target.takeNumber, target.language)
+        buildSrtFilename(target.takeNumber, target.language, speed)
       );
     },
-    [history]
+    [history, playbackSpeed]
   );
 
   const downloadClipTimestampJson = useCallback(
@@ -1175,15 +1246,19 @@ export function useGeminiTts(): UseGeminiTtsReturn {
             : [];
       if (effectiveCues.length === 0) return;
 
+      const speed = clampPlaybackSpeed(playbackSpeed);
+      const scaledCues = scaleCuesForSpeed(effectiveCues, speed);
+      const scaledDuration = target.durationSec / speed;
+
       const jsonText = serializeTimestampJson(
         buildTimestampJsonData({
           takeNumber: target.takeNumber,
           language: target.language,
           voiceMode: target.voiceMode,
           speakersSummary: target.speakersSummary,
-          durationSec: target.durationSec,
+          durationSec: scaledDuration,
           script: target.script,
-          srtCues: effectiveCues,
+          srtCues: scaledCues,
         })
       );
       const jsonBlob = new Blob([jsonText], {
@@ -1191,7 +1266,7 @@ export function useGeminiTts(): UseGeminiTtsReturn {
       });
       triggerFileDownload(jsonBlob, buildTimestampJsonFilename());
     },
-    [history]
+    [history, playbackSpeed]
   );
 
   const regenerateClipSrt = useCallback(
@@ -1259,21 +1334,43 @@ export function useGeminiTts(): UseGeminiTtsReturn {
 
   const updateClipSrtText = useCallback(
     (clipId: string, nextRawSrt: string) => {
+      const speed = clampPlaybackSpeed(playbackSpeed);
       const parsedCues = parseSrtText(nextRawSrt);
+      const isDefault = isDefaultPlaybackSpeed(speed);
+
+      // Map edited timestamps from scaled view back to the lossless 1x master timeline
+      let prevEnd = 0;
+      const masterCues: SrtCue[] = isDefault
+        ? parsedCues
+        : parsedCues.map((cue, idx) => {
+            const rawStart = Math.round(Math.max(0, cue.startSec * speed) * 1000) / 1000;
+            const startSec = idx === 0 ? rawStart : Math.max(prevEnd, rawStart);
+            const rawEnd = Math.round(Math.max(0, cue.endSec * speed) * 1000) / 1000;
+            const endSec = Math.round(Math.max(startSec + 0.05, rawEnd) * 1000) / 1000;
+            prevEnd = endSec;
+            return {
+              ...cue,
+              index: idx + 1,
+              startSec,
+              endSec,
+            };
+          });
+      const masterSrtText = isDefault ? nextRawSrt : serializeSrt(masterCues);
+
       setHistory((prev) =>
         prev.map((clip) =>
           clip.id === clipId
             ? {
                 ...clip,
-                srtText: nextRawSrt,
-                srtCues: parsedCues,
+                srtText: masterSrtText,
+                srtCues: masterCues,
               }
             : clip
         )
       );
-      void syncTakeSrtToFirestore(clipId, nextRawSrt).catch(() => {});
+      void syncTakeSrtToFirestore(clipId, masterSrtText).catch(() => {});
     },
-    [syncTakeSrtToFirestore]
+    [playbackSpeed, syncTakeSrtToFirestore]
   );
 
   const removeClip = useCallback(
@@ -1354,7 +1451,11 @@ export function useGeminiTts(): UseGeminiTtsReturn {
     activeClip,
     activeClipId,
     autoPlayNonce,
+    playbackSpeed,
+    setPlaybackSpeed,
+    resetPlaybackSpeed,
     encodingMp3Id,
+    encodingWavId,
     generateVoice,
     selectClip,
     downloadClipWav,

@@ -8,16 +8,25 @@ import {
   Play,
   RefreshCw,
 } from 'lucide-react';
-import type { SrtCue, SrtSettings, VoiceClip } from '../types/tts';
+import {
+  formatPlaybackSpeed,
+  isDefaultPlaybackSpeed,
+  type SrtCue,
+  type SrtSettings,
+  type VoiceClip,
+} from '../types/tts';
 import {
   buildTimestampJsonData,
   formatSrtTimestamp,
+  scaleCuesForSpeed,
+  serializeSrt,
   serializeTimestampJson,
 } from '../utils/srtGenerator';
 
 interface SrtStudioPanelProps {
   clip: VoiceClip | null;
   currentTime: number;
+  playbackSpeed: number;
   globalSrtSettings: SrtSettings;
   onUpdateGlobalSettings: React.Dispatch<React.SetStateAction<SrtSettings>>;
   onRegenerateSrt: (clipId: string, nextSettings?: SrtSettings) => Promise<void>;
@@ -31,6 +40,7 @@ interface SrtStudioPanelProps {
 export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
   clip,
   currentTime,
+  playbackSpeed,
   globalSrtSettings,
   onUpdateGlobalSettings,
   onRegenerateSrt,
@@ -59,24 +69,38 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
     }
   }, [clip?.id, clip?.srtSettings.wordsPerLine, clip?.srtSettings.linesPerCue, globalSrtSettings.wordsPerLine, globalSrtSettings.linesPerCue]);
 
+  const isDefaultSpeed = isDefaultPlaybackSpeed(playbackSpeed);
+  const speedDisplay = formatPlaybackSpeed(playbackSpeed);
+
+  const scaledCues = useMemo(() => {
+    if (!clip || clip.srtCues.length === 0) return [];
+    return scaleCuesForSpeed(clip.srtCues, playbackSpeed);
+  }, [clip, playbackSpeed]);
+
+  const scaledSrtText = useMemo(() => {
+    if (!clip) return '';
+    if (isDefaultSpeed) return clip.srtText;
+    return scaledCues.length > 0 ? serializeSrt(scaledCues) : '';
+  }, [clip, isDefaultSpeed, scaledCues]);
+
   const timestampJsonText = useMemo(() => {
-    if (!clip || clip.srtCues.length === 0) return '';
+    if (!clip || scaledCues.length === 0) return '';
     return serializeTimestampJson(
       buildTimestampJsonData({
         takeNumber: clip.takeNumber,
         language: clip.language,
         voiceMode: clip.voiceMode,
         speakersSummary: clip.speakersSummary,
-        durationSec: clip.durationSec,
+        durationSec: clip.durationSec / playbackSpeed,
         script: clip.script,
-        srtCues: clip.srtCues,
+        srtCues: scaledCues,
       })
     );
-  }, [clip]);
+  }, [clip, scaledCues, playbackSpeed]);
 
   const handleCopySrt = async () => {
     if (!clip) return;
-    const textToCopy = viewMode === 'json' ? timestampJsonText : clip.srtText;
+    const textToCopy = viewMode === 'json' ? timestampJsonText : scaledSrtText;
     if (!textToCopy.trim()) return;
     try {
       await navigator.clipboard.writeText(textToCopy);
@@ -136,6 +160,14 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
           </h2>
           <span className="font-mono text-xs tabular-nums text-[#94A3B8] whitespace-nowrap">
             {clip.srtCues.length} {clip.srtCues.length === 1 ? 'cue' : 'cues'}
+            {!isDefaultSpeed && (
+              <>
+                <span aria-hidden="true" className="mx-1.5 text-[#475569]">
+                  ·
+                </span>
+                <span className="text-amber-400">{speedDisplay}</span>
+              </>
+            )}
           </span>
         </div>
 
@@ -295,6 +327,7 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
           {clip.srtCues.map((cue, idx) => {
             const isActiveCue =
               currentTime >= cue.startSec && currentTime <= cue.endSec;
+            const displayCue = scaledCues[idx] ?? cue;
 
             return (
               <li
@@ -316,7 +349,8 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
                     </span>
                     <span className="text-[#475569]">·</span>
                     <span>
-                      {formatSrtTimestamp(cue.startSec)} → {formatSrtTimestamp(cue.endSec)}
+                      {formatSrtTimestamp(displayCue.startSec)} →{' '}
+                      {formatSrtTimestamp(displayCue.endSec)}
                     </span>
                   </button>
 
@@ -341,7 +375,7 @@ export const SrtStudioPanel: React.FC<SrtStudioPanelProps> = ({
         <div className="p-4 sm:p-5">
           <textarea
             aria-label="Raw SRT subtitle file editor"
-            value={clip.srtText}
+            value={scaledSrtText}
             onChange={(e) => onUpdateRawSrt(clip.id, e.target.value)}
             rows={12}
             spellCheck={false}

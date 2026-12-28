@@ -1,5 +1,10 @@
 import { Mp3Encoder } from '@breezystack/lamejs';
-import type { LanguageId } from '../types/tts';
+import {
+  clampPlaybackSpeed,
+  formatPlaybackSpeed,
+  isDefaultPlaybackSpeed,
+  type LanguageId,
+} from '../types/tts';
 
 export interface ParsedWavAudio {
   sampleRate: number;
@@ -205,13 +210,257 @@ export function extractWaveformAndDuration(
 }
 
 /**
- * Encodes a WAV Blob into a standard MP3 Blob using pure-JS @breezystack/lamejs.
+ * Single-stage Waveform Similarity Overlap-Add (WSOLA) time-stretching for speech.
+ * Preserves original vocal pitch while keeping consonants crisp (safe for 0.55x - 1.85x).
  */
-export async function encodeWavBlobToMp3(wavBlob: Blob, kbps = 128): Promise<Blob> {
+function runSingleWsolaStage(
+  inputChannels: Float32Array[],
+  sampleRate: number,
+  tempo: number
+): Float32Array[] {
+  const numChannels = inputChannels.length;
+  const totalFrames = inputChannels[0]?.length ?? 0;
+  if (totalFrames === 0 || numChannels === 0) {
+    return inputChannels;
+  }
+
+  const targetFrames = Math.max(1, Math.round(totalFrames / tempo));
+  if (Math.abs(tempo - 1) < 0.001) {
+    return inputChannels;
+  }
+
+  const winSizeRaw = Math.max(64, Math.round(sampleRate * 0.032));
+  const winSize = winSizeRaw % 2 === 0 ? winSizeRaw : winSizeRaw + 1;
+  const overlapSize = Math.floor(winSize / 2);
+  const searchRadius = Math.max(16, Math.round(sampleRate * 0.011));
+
+  // Very short audio fallback: linear interpolation so we never crash or return empty output
+  if (totalFrames < winSize * 2 || targetFrames < winSize) {
+    return inputChannels.map((ch) => resampleToTargetRate(ch, totalFrames, targetFrames));
+  }
+
+  // Mono reference guide so stereo channels stay strictly phase-locked
+  const guide =
+    numChannels === 1
+      ? inputChannels[0]
+      : (() => {
+          const mono = new Float32Array(totalFrames);
+          const scale = 1 / numChannels;
+          for (let i = 0; i < totalFrames; i++) {
+            let sum = 0;
+            for (let c = 0; c < numChannels; c++) sum += inputChannels[c][i];
+            mono[i] = sum * scale;
+          }
+          return mono;
+        })();
+
+  // Precompute complementary Hanning crossfade ramps (fadeOut + fadeIn === 1.0)
+  const fadeOut = new Float32Array(overlapSize);
+  const fadeIn = new Float32Array(overlapSize);
+  for (let i = 0; i < overlapSize; i++) {
+    const theta = (Math.PI * i) / overlapSize;
+    fadeOut[i] = 0.5 * (1 + Math.cos(theta));
+    fadeIn[i] = 0.5 * (1 - Math.cos(theta));
+  }
+
+  const outputs = Array.from({ length: numChannels }, () => new Float32Array(targetFrames));
+
+  // Copy initial attack segment cleanly
+  const initialCopy = Math.min(overlapSize, totalFrames, targetFrames);
+  for (let c = 0; c < numChannels; c++) {
+    outputs[c].set(inputChannels[c].subarray(0, initialCopy), 0);
+  }
+
+  let outPos = overlapSize;
+  let refPos = overlapSize;
+  const maxCandStart = totalFrames - overlapSize * 2;
+  const corrStep = sampleRate >= 20000 ? 2 : 1;
+
+  while (outPos + overlapSize <= targetFrames) {
+    const nomPos = Math.round(outPos * tempo);
+    const searchStart = Math.max(0, Math.min(maxCandStart, nomPos - searchRadius));
+    const searchEnd = Math.max(0, Math.min(maxCandStart, nomPos + searchRadius));
+
+    let bestPos = Math.max(0, Math.min(maxCandStart, nomPos));
+
+    // Only run normalized cross-correlation when we have a valid natural continuation tail
+    if (refPos >= 0 && refPos + overlapSize <= totalFrames && searchEnd > searchStart) {
+      let refEnergy = 0;
+      for (let i = 0; i < overlapSize; i += corrStep) {
+        const r = guide[refPos + i];
+        refEnergy += r * r;
+      }
+
+      if (refEnergy > 1e-7) {
+        let bestScore = -1;
+        for (let cand = searchStart; cand <= searchEnd; cand++) {
+          let dot = 0;
+          let candEnergy = 0;
+          for (let i = 0; i < overlapSize; i += corrStep) {
+            const a = guide[refPos + i];
+            const b = guide[cand + i];
+            dot += a * b;
+            candEnergy += b * b;
+          }
+          if (candEnergy <= 1e-7) continue;
+          const score = dot / Math.sqrt(refEnergy * candEnergy);
+          if (score > bestScore) {
+            bestScore = score;
+            bestPos = cand;
+          }
+        }
+      }
+    }
+
+    const hasValidRef = refPos >= 0 && refPos + overlapSize <= totalFrames;
+    for (let c = 0; c < numChannels; c++) {
+      const src = inputChannels[c];
+      const dst = outputs[c];
+      if (hasValidRef) {
+        for (let i = 0; i < overlapSize; i++) {
+          dst[outPos + i] =
+            src[refPos + i] * fadeOut[i] + src[bestPos + i] * fadeIn[i];
+        }
+      } else {
+        for (let i = 0; i < overlapSize; i++) {
+          dst[outPos + i] = src[bestPos + i];
+        }
+      }
+    }
+
+    refPos = bestPos + overlapSize;
+    outPos += overlapSize;
+  }
+
+  // Smoothly fill any final partial hop (< overlapSize)
+  const remainingOut = targetFrames - outPos;
+  if (remainingOut > 0) {
+    const safeRefStart = Math.max(0, Math.min(totalFrames - remainingOut, refPos));
+    for (let c = 0; c < numChannels; c++) {
+      const src = inputChannels[c];
+      const dst = outputs[c];
+      for (let i = 0; i < remainingOut; i++) {
+        const s = src[safeRefStart + i] ?? 0;
+        const tailFade = remainingOut > 16 ? 1 - (i / remainingOut) * 0.15 : 1;
+        dst[outPos + i] = s * tailFade;
+      }
+    }
+  }
+
+  return outputs;
+}
+
+/**
+ * Pitch-preserved time-stretching for 16-bit interleaved PCM audio (0.5x to 3.0x).
+ * Uses a two-stage cascade for extreme tempos (>= 1.8x or <= 0.55x) like FFmpeg atempo.
+ */
+export function timeStretchPcmWsola(
+  pcmSamples: Int16Array,
+  sampleRate: number,
+  numChannels: number,
+  rawSpeed: number
+): Int16Array {
+  const speed = clampPlaybackSpeed(rawSpeed);
+  const channels = numChannels === 2 ? 2 : 1;
+  if (isDefaultPlaybackSpeed(speed) || pcmSamples.length === 0) {
+    return pcmSamples;
+  }
+
+  const totalFrames = Math.floor(pcmSamples.length / channels);
+  if (totalFrames === 0) return pcmSamples;
+
+  let channelBuffers: Float32Array[] = Array.from(
+    { length: channels },
+    () => new Float32Array(totalFrames)
+  );
+  if (channels === 1) {
+    for (let i = 0; i < totalFrames; i++) {
+      channelBuffers[0][i] = pcmSamples[i] / 32768;
+    }
+  } else {
+    for (let i = 0; i < totalFrames; i++) {
+      channelBuffers[0][i] = pcmSamples[i * 2] / 32768;
+      channelBuffers[1][i] = pcmSamples[i * 2 + 1] / 32768;
+    }
+  }
+
+  // Cascade two gentle stages at extreme ratios so speech stays natural and crisp
+  const stages: number[] =
+    speed > 1.8 || speed < 0.55 ? [Math.sqrt(speed), Math.sqrt(speed)] : [speed];
+
+  for (const stageTempo of stages) {
+    channelBuffers = runSingleWsolaStage(channelBuffers, sampleRate, stageTempo);
+  }
+
+  const outFrames = channelBuffers[0]?.length ?? 0;
+  const output = new Int16Array(outFrames * channels);
+  if (channels === 1) {
+    const ch0 = channelBuffers[0];
+    for (let i = 0; i < outFrames; i++) {
+      const clamped = Math.max(-1, Math.min(1, ch0[i]));
+      output[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    }
+  } else {
+    const left = channelBuffers[0];
+    const right = channelBuffers[1];
+    for (let i = 0; i < outFrames; i++) {
+      const cl = Math.max(-1, Math.min(1, left[i]));
+      const cr = Math.max(-1, Math.min(1, right[i]));
+      output[i * 2] = cl < 0 ? Math.round(cl * 32768) : Math.round(cl * 32767);
+      output[i * 2 + 1] = cr < 0 ? Math.round(cr * 32768) : Math.round(cr * 32767);
+    }
+  }
+
+  return output;
+}
+
+/**
+ * Returns a pitch-preserved speed-adjusted WAV Blob (instant pass-through at 1x).
+ */
+export async function buildSpeedAdjustedWavBlob(
+  wavBlob: Blob,
+  rawSpeed = 1
+): Promise<Blob> {
+  const speed = clampPlaybackSpeed(rawSpeed);
+  if (isDefaultPlaybackSpeed(speed)) {
+    return wavBlob;
+  }
+
   const wavBuffer = await wavBlob.arrayBuffer();
   const { sampleRate, numChannels, pcmSamples } = parseWavBuffer(wavBuffer);
+  const channels = numChannels === 2 ? 2 : 1;
+  const stretchedPcm = timeStretchPcmWsola(pcmSamples, sampleRate, channels, speed);
+
+  const pcmBytes = new Uint8Array(stretchedPcm.length * 2);
+  const view = new DataView(pcmBytes.buffer);
+  for (let i = 0; i < stretchedPcm.length; i++) {
+    view.setInt16(i * 2, stretchedPcm[i], true);
+  }
+
+  const wavBytes = wrapRawPcmAsWav(pcmBytes, sampleRate, channels, 16);
+  const outBuffer = new ArrayBuffer(wavBytes.byteLength);
+  new Uint8Array(outBuffer).set(wavBytes);
+  return new Blob([outBuffer], { type: 'audio/wav' });
+}
+
+/**
+ * Encodes a WAV Blob into a standard MP3 Blob using pure-JS @breezystack/lamejs,
+ * optionally applying pitch-preserved WSOLA speed adjustment.
+ */
+export async function encodeWavBlobToMp3(
+  wavBlob: Blob,
+  kbps = 128,
+  rawSpeed = 1
+): Promise<Blob> {
+  const speed = clampPlaybackSpeed(rawSpeed);
+  const wavBuffer = await wavBlob.arrayBuffer();
+  const { sampleRate, numChannels, pcmSamples: sourcePcm } = parseWavBuffer(wavBuffer);
 
   const channels = numChannels === 2 ? 2 : 1;
+  const pcmSamples = isDefaultPlaybackSpeed(speed)
+    ? sourcePcm
+    : timeStretchPcmWsola(sourcePcm, sampleRate, channels, speed);
+
   const encoder = new Mp3Encoder(channels, sampleRate, kbps);
   const mp3Chunks: BlobPart[] = [];
   const frameBlock = 1152;
@@ -267,10 +516,14 @@ export function triggerFileDownload(blob: Blob, filename: string): void {
 export function buildClipFilename(
   takeNumber: number,
   language: LanguageId,
-  ext: 'mp3' | 'wav'
+  ext: 'mp3' | 'wav',
+  speed = 1
 ): string {
   const padded = String(takeNumber).padStart(2, '0');
-  return `voiceover-take-${padded}-${language}.${ext}`;
+  const speedSuffix = isDefaultPlaybackSpeed(speed)
+    ? ''
+    : `-${formatPlaybackSpeed(speed)}`;
+  return `voiceover-take-${padded}-${language}${speedSuffix}.${ext}`;
 }
 
 export function formatTimecode(seconds: number): string {
